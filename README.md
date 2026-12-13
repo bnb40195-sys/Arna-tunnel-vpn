@@ -51,7 +51,7 @@
 │       └── res/                      # الأيقونة والنصوص والثيم الداكن
 ├── gradle/
 │   ├── libs.versions.toml            # كتالوج إصدارات Gradle (AGP 8.7.3, Kotlin 2.0.21, SDK 35)
-│   └── wrapper/gradle-wrapper.properties # إعداد Gradle 8.14.3
+│   └── wrapper/gradle-wrapper.properties # إعداد Gradle 8.9 المتوافق مع AGP 8.7.3
 ├── .github/workflows/
 │   └── android-debug-apk.yml         # مسار بناء وإصدار تلقائي على GitHub لإنتاج Debug و Release APK
 ├── scripts/
@@ -151,7 +151,7 @@ powershell -ExecutionPolicy Bypass -File scripts/fix-android-sdk.ps1
 ### الطريقة الأولى: البناء والإصدار التلقائي عبر GitHub Actions
 تم تحديث وإصلاح ملف `.github/workflows/android-debug-apk.yml` بالكامل ليقوم بما يلي:
 1. تثبيت حزم الويب عبر **Bun (`bun.lock`)** مع دعم الرجوع إلى **npm**، وبناء حزمة الأندرويد بمسار نسبي (`ANDROID_BUILD=true npm run build`) ونسخها إلى `app/src/main/assets/www/`.
-2. إعداد **JDK 17** و **Android SDK 35** (`Build-Tools 35.0.0`) وكتابة `local.properties` وتشغيل **Gradle 8.14.3**.
+2. إعداد **JDK 17** و **Android SDK 35** (`Build-Tools 35.0.0`) وكتابة `local.properties` وتشغيل **Gradle 8.9**.
 3. بناء **`Arna-tunnel-debug.apk`** (`assembleDebug`) وبناء **`Arna-tunnel-release.apk`** الموقّع (`assembleRelease`) مع التحقق عبر `apksigner`.
 4. رفع الملفين في قسم **Artifacts**، وعند دفع وسم إصدار مثل `v1.0.0` (أو تشغيل `workflow_dispatch` مع تحديد `release_tag`) يتم نشر **GitHub Release** رسمي مرفق به ملفا الـ APK مباشرة.
 

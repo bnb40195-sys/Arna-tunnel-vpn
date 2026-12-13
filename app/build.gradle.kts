@@ -77,7 +77,9 @@ dependencies {
     implementation(libs.bundles.androidx.core)
     implementation(libs.bundles.webview.twa)
     implementation(libs.hev.tunnel) {
-        isTransitive = false
+        exclude(group = "androidx.core")
+        exclude(group = "androidx.appcompat")
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
     }
 
     testImplementation(libs.junit)
