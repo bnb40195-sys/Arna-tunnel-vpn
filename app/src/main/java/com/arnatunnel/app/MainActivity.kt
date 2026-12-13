@@ -45,7 +45,7 @@ class MainActivity : AppCompatActivity() {
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) {
+    ) { _ ->
         // Proceed with VPN preparation regardless of notification grant
         prepareAndStartVpn()
     }

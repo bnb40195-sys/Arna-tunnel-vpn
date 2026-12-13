@@ -196,7 +196,7 @@ class ArnaVpnService : VpnService() {
         val tunFd = establishedTun.fd
         val configPath = configFile.absolutePath
 
-        Thread({
+        Thread(Runnable {
             try {
                 TProxyBridge.start(configPath, tunFd)
             } catch (_: Throwable) {
@@ -561,7 +561,7 @@ class ArnaVpnService : VpnService() {
             val closed = AtomicBoolean(false)
 
             // Upstream UDP -> Local hev-socks5-tunnel UDP
-            val upstreamReader = executor.submit {
+            val upstreamReader = executor.submit(Runnable {
                 val recvBuf = ByteArray(65535)
                 while (!closed.get() && !upstreamUdp.isClosed && !localUdp.isClosed) {
                     try {
@@ -589,10 +589,10 @@ class ArnaVpnService : VpnService() {
                         if (closed.get()) break
                     }
                 }
-            }
+            })
 
             // Local hev-socks5-tunnel UDP -> Protected Upstream UDP
-            val localReader = executor.submit {
+            val localReader = executor.submit(Runnable {
                 val recvBuf = ByteArray(65535)
                 while (!closed.get() && !localUdp.isClosed && !upstreamUdp.isClosed) {
                     try {
@@ -648,7 +648,7 @@ class ArnaVpnService : VpnService() {
                         if (closed.get()) break
                     }
                 }
-            }
+            })
 
             // Per RFC 1928, keep association alive until TCP control socket closes
             val sink = ByteArray(256)
@@ -688,7 +688,7 @@ class ArnaVpnService : VpnService() {
         upIn: InputStream,
         upOut: OutputStream
     ) {
-        val upPump = executor.submit {
+        val upPump = executor.submit(Runnable {
             val buf = ByteArray(16384)
             try {
                 while (true) {
@@ -700,7 +700,7 @@ class ArnaVpnService : VpnService() {
                 }
             } catch (_: Exception) {
             }
-        }
+        })
 
         val buf = ByteArray(16384)
         try {
