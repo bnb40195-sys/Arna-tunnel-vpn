@@ -43,12 +43,15 @@
 │   ├── build.gradle.kts              # إعدادات تطبيق أندرويد واستهلاك كتالوج libs.versions.toml
 │   ├── proguard-rules.pro            # قواعد ProGuard
 │   └── src/main/
-│       ├── AndroidManifest.xml       # الصلاحيات وإعدادات RTL والشاشة الرئيسية
-│       ├── java/com/arnatunnel/app/MainActivity.kt
+│       ├── AndroidManifest.xml       # الصلاحيات وإعدادات RTL وخدمة ArnaVpnService
+│       ├── java/com/arnatunnel/app/
+│       │   ├── MainActivity.kt       # واجهة WebView وجسر ArnaAndroidVpn
+│       │   ├── ArnaVpnService.kt     # خدمة الـ VPN النظامية + SOCKS5/UDP المحمي
+│       │   └── TProxyBridge.java     # جسر JNI لتشغيل مكتبة hev-socks5-tunnel
 │       └── res/                      # الأيقونة والنصوص والثيم الداكن
 ├── gradle/
 │   ├── libs.versions.toml            # كتالوج إصدارات Gradle (AGP 8.7.3, Kotlin 2.0.21, SDK 35)
-│   └── wrapper/gradle-wrapper.properties
+│   └── wrapper/gradle-wrapper.properties # إعداد Gradle 8.14.3
 ├── .github/workflows/
 │   └── android-debug-apk.yml         # مسار بناء وإصدار تلقائي على GitHub لإنتاج Debug و Release APK
 ├── scripts/
@@ -69,7 +72,7 @@
 
 ## التشغيل محلياً (تطبيق الويب والخادم)
 
-**المتطلبات:** Node.js 18+ و npm.
+**المتطلبات:** Node.js 22+ (مع Bun أو npm).
 
 ```bash
 # 1. تثبيت الحزم
@@ -146,9 +149,9 @@ powershell -ExecutionPolicy Bypass -File scripts/fix-android-sdk.ps1
 > **ملاحظة تقنية:** بيئة المعاينة السحابية تحتوي على Node.js فقط ولا تضم **Java JDK** أو **Android SDK**، لكن المشروع مهيأ بالكامل لبناء وتوقيع ملفات APK تلقائياً عبر GitHub Actions أو محلياً:
 
 ### الطريقة الأولى: البناء والإصدار التلقائي عبر GitHub Actions
-تم إصلاح ملف `.github/workflows/android-debug-apk.yml` بالكامل ليقوم بما يلي:
-1. تثبيت حزم الويب وبناء حزمة الأندرويد بمسار نسبي (`ANDROID_BUILD=true npm run build`) ونسخها إلى `app/src/main/assets/www/`.
-2. إعداد **JDK 17** و **Android SDK 35** وكتابة `local.properties` و **Gradle 8.9**.
+تم تحديث وإصلاح ملف `.github/workflows/android-debug-apk.yml` بالكامل ليقوم بما يلي:
+1. تثبيت حزم الويب عبر **Bun (`bun.lock`)** مع دعم الرجوع إلى **npm**، وبناء حزمة الأندرويد بمسار نسبي (`ANDROID_BUILD=true npm run build`) ونسخها إلى `app/src/main/assets/www/`.
+2. إعداد **JDK 17** و **Android SDK 35** (`Build-Tools 35.0.0`) وكتابة `local.properties` وتشغيل **Gradle 8.14.3**.
 3. بناء **`Arna-tunnel-debug.apk`** (`assembleDebug`) وبناء **`Arna-tunnel-release.apk`** الموقّع (`assembleRelease`) مع التحقق عبر `apksigner`.
 4. رفع الملفين في قسم **Artifacts**، وعند دفع وسم إصدار مثل `v1.0.0` (أو تشغيل `workflow_dispatch` مع تحديد `release_tag`) يتم نشر **GitHub Release** رسمي مرفق به ملفا الـ APK مباشرة.
 
@@ -160,6 +163,7 @@ powershell -ExecutionPolicy Bypass -File scripts/fix-android-sdk.ps1
 ANDROID_BUILD=true npm run build
 rm -rf app/src/main/assets/www && mkdir -p app/src/main/assets/www
 cp -r dist/. app/src/main/assets/www/
+rm -rf app/src/main/assets/www/assets/aistudio
 
 # 2. إنشاء ملف التصحيح Debug APK وملف Release APK
 gradle assembleDebug assembleRelease

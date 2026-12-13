@@ -57,11 +57,11 @@ class ArnaVpnService : VpnService() {
 
         @Volatile
         var isRunning: Boolean = false
-            private set
+            internal set
 
         @Volatile
         var activeServerName: String = ""
-            private set
+            internal set
 
         @Volatile
         var stateListener: ((String) -> Unit)? = null
@@ -723,7 +723,7 @@ class ArnaVpnService : VpnService() {
         if (b == -1) return null
         while (b != -1) {
             if (b == '\n'.code) break
-            if (b != '\r'.code) sb.append(b.toChar())
+            if (b != '\r'.code) sb.append(Char(b))
             b = input.read()
         }
         return sb.toString()

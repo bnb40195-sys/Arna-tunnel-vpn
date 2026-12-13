@@ -56,12 +56,17 @@ if (Test-Path $SdkManager) {
 if (Get-Command npm -ErrorAction SilentlyContinue) {
     Write-Host "[+] Building Android web assets..." -ForegroundColor Cyan
     Push-Location $RootDir
+    if (-not (Test-Path "node_modules")) {
+        npm install --legacy-peer-deps --no-audit --no-fund
+    }
     $env:ANDROID_BUILD = "true"
     npm run build
     $WwwDir = Join-Path $RootDir "app\src\main\assets\www"
     if (Test-Path $WwwDir) { Remove-Item -Recurse -Force $WwwDir }
     New-Item -ItemType Directory -Force -Path $WwwDir | Out-Null
     Copy-Item -Path (Join-Path $RootDir "dist\*") -Destination $WwwDir -Recurse -Force
+    $AiStudioAssets = Join-Path $WwwDir "assets\aistudio"
+    if (Test-Path $AiStudioAssets) { Remove-Item -Recurse -Force $AiStudioAssets }
     Pop-Location
     Write-Host "[+] Synced dist/ to app/src/main/assets/www/" -ForegroundColor Green
 }

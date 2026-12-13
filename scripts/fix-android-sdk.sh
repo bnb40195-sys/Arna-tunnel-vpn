@@ -134,15 +134,25 @@ fi
 # 6. Build Android web assets
 echo "[+] Building Android web bundle and syncing assets..."
 cd "$ROOT_DIR"
-if [ -f package.json ] && command -v npm >/dev/null 2>&1; then
-  if [ ! -d node_modules ]; then
-    npm install --legacy-peer-deps --no-audit --no-fund
+if [ -f package.json ]; then
+  if command -v bun >/dev/null 2>&1 && [ -f bun.lock ]; then
+    if [ ! -d node_modules ]; then
+      bun install --frozen-lockfile || bun install
+    fi
+    ANDROID_BUILD=true bun run build
+  elif command -v npm >/dev/null 2>&1; then
+    if [ ! -d node_modules ]; then
+      npm install --legacy-peer-deps --no-audit --no-fund
+    fi
+    ANDROID_BUILD=true npm run build
   fi
-  ANDROID_BUILD=true npm run build
-  rm -rf "$ROOT_DIR/app/src/main/assets/www"
-  mkdir -p "$ROOT_DIR/app/src/main/assets/www"
-  cp -r "$ROOT_DIR/dist/." "$ROOT_DIR/app/src/main/assets/www/"
-  echo "[+] Copied dist/ into app/src/main/assets/www/"
+  if [ -d "$ROOT_DIR/dist" ]; then
+    rm -rf "$ROOT_DIR/app/src/main/assets/www"
+    mkdir -p "$ROOT_DIR/app/src/main/assets/www"
+    cp -r "$ROOT_DIR/dist/." "$ROOT_DIR/app/src/main/assets/www/"
+    rm -rf "$ROOT_DIR/app/src/main/assets/www/assets/aistudio"
+    echo "[+] Copied dist/ into app/src/main/assets/www/"
+  fi
 fi
 
 # 7. Generate Gradle Wrapper if gradle CLI is available and gradlew is missing

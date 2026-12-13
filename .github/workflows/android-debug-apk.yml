@@ -29,9 +29,16 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
       - name: Install web dependencies & build Android bundle
         run: |
-          if [ -f package-lock.json ]; then
+          if [ -f bun.lock ]; then
+            bun install --frozen-lockfile || bun install
+          elif [ -f package-lock.json ]; then
             npm ci --legacy-peer-deps
           else
             npm install --legacy-peer-deps --no-audit --no-fund
@@ -40,6 +47,7 @@ jobs:
           rm -rf app/src/main/assets/www
           mkdir -p app/src/main/assets/www
           cp -r dist/. app/src/main/assets/www/
+          rm -rf app/src/main/assets/www/assets/aistudio
 
       - name: Setup Java 17
         uses: actions/setup-java@v5
