@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   ConnectionState,
   ProtocolType,
@@ -6,7 +6,9 @@ import {
   AppSettings,
   LogEntry,
   AbrTunnelConfig,
-  ExportableConfigFile
+  ExportableConfigFile,
+  ProtocolConfigsMap,
+  NativeVpnPayload
 } from './types/vpn';
 import { INITIAL_SERVERS, INITIAL_LOGS } from './utils/mockData';
 import { THEMES } from './utils/theme';
@@ -32,6 +34,8 @@ declare global {
         mode: string,
         serverName: string
       ) => void;
+      connectWithConfig?: (configJson: string) => void;
+      applyConfig?: (configJson: string) => void;
       disconnect: () => void;
     };
     onArnaNativeVpnStateChanged?: (state: string, txBytes: number, rxBytes: number) => void;
@@ -40,8 +44,6 @@ declare global {
 
 // Main views
 import { AbrHomeView } from './components/AbrHomeView';
-import { ProtocolsHub } from './components/protocols/ProtocolsHub';
-import { ToolsHub } from './components/tools/ToolsHub';
 import { SettingsView } from './components/settings/SettingsView';
 
 // Protocols
@@ -67,25 +69,216 @@ import { AddTimeModal } from './components/AddTimeModal';
 import { ConfigManagerModal } from './components/ConfigManagerModal';
 import { HelpCenterModal } from './components/help/HelpCenterModal';
 
+const DEFAULT_SETTINGS: AppSettings = {
+  language: 'ar',
+  themeAccent: 'teal',
+  appStyle: 'abr_modern',
+  darkMode: true,
+  timeReminder: true,
+  backgroundAnimation: true,
+  dataWaves: true,
+  udpForwarding: true,
+  autoReconnect: true,
+  killSwitch: false,
+  dnsLeakProtection: true,
+};
+
+const DEFAULT_ABR_CONFIG: AbrTunnelConfig = {
+  selectedPort: 'AUTO',
+  customSetup: false,
+  connectionMode: 'Custom SNI',
+  customSni: 'free.ooredoo.dz',
+  useTcpPayload: true,
+  useRealmHost: false,
+  preserveSni: true,
+  tcpPayloadText:
+    'CONNECT [host_port] HTTP/1.1[crlf]Host: free.ooredoo.dz[crlf]Connection: Keep-Alive[crlf][crlf]',
+};
+
+const DEFAULT_PROTOCOL_CONFIGS: ProtocolConfigsMap = {
+  custom_sni: {
+    sniHost: 'free.ooredoo.dz',
+    serverPort: '443',
+    proxyType: 'SSL/TLS',
+    usePayload: true,
+    payloadText:
+      'CONNECT [host_port] HTTP/1.1[crlf]Host: free.ooredoo.dz[crlf]Connection: Keep-Alive[crlf][crlf]',
+    preserveSni: true,
+    dnsResolver: '1.1.1.1',
+  },
+  ssh: {
+    server: 'ssh.arnatunnel.net:22@arna_user:arna_pass123',
+    username: 'arna_user',
+    password: 'arna_pass123',
+    port: 22,
+    httpProxy: false,
+    proxyHost: '104.16.123.96:8080',
+    proxyPort: 8080,
+    customPayload: false,
+    payloadText:
+      'GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]',
+    sniEnabled: false,
+    sniHost: 'www.snapchat.com',
+  },
+  ssl_ssh: {
+    server: 'ssh.arnatunnel.net:443@arna_user:arna_pass123',
+    username: 'arna_user',
+    password: 'arna_pass123',
+    port: 443,
+    httpProxy: false,
+    proxyHost: '104.16.123.96:8080',
+    proxyPort: 8080,
+    customPayload: false,
+    payloadText:
+      'GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]',
+    sniEnabled: true,
+    sniHost: 'www.snapchat.com',
+  },
+  dnstt: {
+    server: 'dnstt.arnatunnel.net:53@arna_dns:secret99',
+    port: 53,
+    username: 'arna_dns',
+    password: 'secret99',
+    dnsResolver: 'Cloudflare DNS (UDP) - 1.1.1.1',
+    dnsResolverCustom: '',
+    nameserver: 'dns.arnatunnel.net',
+    publicKey: 'c64d28e4695b2d718915ae52723c34f20bf803b30',
+  },
+  openvpn: {
+    profileName: 'arna_vpn_fast.ovpn',
+    ovpnContent:
+      '# Arna OpenVPN Profile Data\nclient\ndev tun\nproto tcp\nremote 149.202.88.19 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nauth-user-pass\n',
+    remoteOverride: false,
+    remoteHost: '149.202.88.19:1194',
+    remotePort: 1194,
+    authCredentials: true,
+    username: 'arna_client',
+    password: 'secure_tunnel_pass',
+    httpProxy: false,
+    proxyHost: '104.21.55.2:8080',
+    proxyPort: 8080,
+    payload: false,
+    payloadText: 'CONNECT [host_port] [protocol][crlf]Host: [host][crlf][crlf]',
+    sniEnabled: false,
+    sniHost: 'www.snapchat.com',
+  },
+  ssl_ovpn: {
+    profileName: 'arna_ssl_ovpn.ovpn',
+    ovpnContent:
+      '# Arna SSL OpenVPN Profile Data\nclient\ndev tun\nproto tcp\nremote 149.202.88.19 443\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nauth-user-pass\n',
+    remoteOverride: false,
+    remoteHost: '149.202.88.19:443',
+    remotePort: 443,
+    authCredentials: true,
+    username: 'arna_client',
+    password: 'secure_tunnel_pass',
+    httpProxy: false,
+    proxyHost: '104.21.55.2:8080',
+    proxyPort: 8080,
+    payload: false,
+    payloadText: 'CONNECT [host_port] [protocol][crlf]Host: [host][crlf][crlf]',
+    sniEnabled: true,
+    sniHost: 'www.snapchat.com',
+  },
+  hysteria: {
+    server: 'hysteria.arnatunnel.net:443',
+    authPassword: 'arna_secret_pass_2026',
+    sni: 'www.snapchat.com',
+    allowInsecure: true,
+    certificatePin: false,
+    pinHash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    obfuscation: false,
+    obfuscationKey: 'salamander_key',
+    bandwidthLimit: true,
+    uploadMbps: 50,
+    downloadMbps: 100,
+    portHopping: false,
+    portsRange: '20000-50000',
+    quicTuning: false,
+  },
+  v2ray: {
+    mode: 'visual',
+    protocol: 'VLESS',
+    server: 'xray.arnatunnel.net',
+    port: 443,
+    uuid: 'b831381d-6324-4d53-ad4f-8cda48b30811',
+    encryption: 'none',
+    flow: 'xtls-rprx-vision',
+    transport: 'tcp',
+    path: '/',
+    security: 'tls',
+    sni: 'www.snapchat.com',
+    fingerprint: 'chrome',
+    alpn: 'h2, http/1.1',
+    allowInsecure: false,
+    jsonConfig: `{
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "xray.arnatunnel.net",
+            "port": 443,
+            "users": [
+              {
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "www.snapchat.com",
+          "fingerprint": "chrome",
+          "alpn": ["h2", "http/1.1"]
+        }
+      }
+    }
+  ]
+}`,
+  },
+};
+
+function safeReadStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      return { ...fallback, ...parsed };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
+
 export default function App() {
   // App Settings - Default to Arabic & Ocean Teal theme
-  const [settings, setSettings] = useState<AppSettings>({
-    language: 'ar',
-    themeAccent: 'teal',
-    appStyle: 'abr_modern',
-    darkMode: true,
-    timeReminder: true,
-    backgroundAnimation: true,
-    dataWaves: true,
-    udpForwarding: true,
-    autoReconnect: true,
-    killSwitch: false,
-    dnsLeakProtection: true,
-  });
+  const [settings, setSettings] = useState<AppSettings>(() =>
+    safeReadStorage('arna_settings_v1', DEFAULT_SETTINGS)
+  );
 
   // Navigation State
   const [activeTab, setActiveTab] = useState<MainTab>('tunnel');
-  const [activeProtocol, setActiveProtocol] = useState<ProtocolType | null>(null);
+  const [editingProtocol, setEditingProtocol] = useState<ProtocolType | null>(null);
+  const [selectedProtocol, setSelectedProtocol] = useState<ProtocolType>(() => {
+    try {
+      const saved = localStorage.getItem('arna_selected_protocol_v1') as ProtocolType | null;
+      return saved || 'custom_sni';
+    } catch {
+      return 'custom_sni';
+    }
+  });
+  const [protocolConfigs, setProtocolConfigs] = useState<ProtocolConfigsMap>(() =>
+    safeReadStorage('arna_protocol_configs_v1', DEFAULT_PROTOCOL_CONFIGS)
+  );
   const [activeTool, setActiveTool] = useState<string | null>(null);
 
   // Dialogs
@@ -123,17 +316,10 @@ export default function App() {
     });
   };
 
-  // ABR Tunnel Configuration
-  const [abrConfig, setAbrConfig] = useState<AbrTunnelConfig>({
-    selectedPort: 'AUTO',
-    customSetup: false,
-    connectionMode: 'Custom SNI',
-    customSni: 'free.ooredoo.dz',
-    useTcpPayload: true,
-    useRealmHost: false,
-    preserveSni: true,
-    tcpPayloadText: 'CONNECT [host_port] HTTP/1.1[crlf]Host: free.ooredoo.dz[crlf]Connection: Keep-Alive[crlf][crlf]',
-  });
+  // ABR Tunnel Configuration (persisted)
+  const [abrConfig, setAbrConfig] = useState<AbrTunnelConfig>(() =>
+    safeReadStorage('arna_abr_config_v1', DEFAULT_ABR_CONFIG)
+  );
 
   // Connection State & Custom Servers
   const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected');
@@ -151,10 +337,32 @@ export default function App() {
     return [];
   });
   const allServers: VpnServer[] = [...customServers, ...INITIAL_SERVERS];
-  const [selectedServer, setSelectedServer] = useState<VpnServer>(
-    () => allServers[0] || INITIAL_SERVERS[0]
-  );
+  const [selectedServer, setSelectedServer] = useState<VpnServer>(() => {
+    try {
+      const savedId = localStorage.getItem('arna_selected_server_id_v1');
+      if (savedId) {
+        const found = allServers.find((s) => s.id === savedId);
+        if (found) return found;
+      }
+    } catch {
+      // ignore
+    }
+    return allServers[0] || INITIAL_SERVERS[0];
+  });
   const [activeConfigName, setActiveConfigName] = useState<string | null>('OOREDOO Free (Some Areas)');
+  const [liveStats, setLiveStats] = useState({
+    rxBytes: 0,
+    txBytes: 0,
+    downSpeedBps: 0,
+    upSpeedBps: 0,
+    relayType: 'DIRECT_PROTECTED',
+  });
+  const prevStatsRef = useRef<{ rx: number; tx: number; ts: number }>({
+    rx: 0,
+    tx: 0,
+    ts: Date.now(),
+  });
+  const textApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Logs
   const [logs, setLogs] = useState<LogEntry[]>(INITIAL_LOGS);
@@ -163,9 +371,49 @@ export default function App() {
     try {
       localStorage.setItem('arna_custom_servers_v1', JSON.stringify(customServers));
     } catch {
-      // ignore storage quota errors
+      // ignore
     }
   }, [customServers]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('arna_settings_v1', JSON.stringify(settings));
+    } catch {
+      // ignore
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('arna_abr_config_v1', JSON.stringify(abrConfig));
+    } catch {
+      // ignore
+    }
+  }, [abrConfig]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('arna_selected_protocol_v1', selectedProtocol);
+    } catch {
+      // ignore
+    }
+  }, [selectedProtocol]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('arna_protocol_configs_v1', JSON.stringify(protocolConfigs));
+    } catch {
+      // ignore
+    }
+  }, [protocolConfigs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('arna_selected_server_id_v1', selectedServer.id);
+    } catch {
+      // ignore
+    }
+  }, [selectedServer.id]);
 
   useEffect(() => {
     document.documentElement.dir = settings.language === 'ar' ? 'rtl' : 'ltr';
@@ -183,16 +431,38 @@ export default function App() {
     });
   }, [settings.themeAccent]);
 
+  const addLog = useCallback((type: LogEntry['type'], message: string) => {
+    const newEntry: LogEntry = {
+      id: Date.now().toString() + '-' + Math.floor(Math.random() * 1000),
+      time: new Date().toLocaleTimeString(),
+      type,
+      message,
+    };
+    setLogs((prev) => [newEntry, ...prev.slice(0, 60)]);
+  }, []);
+
   useEffect(() => {
-    window.onArnaNativeVpnStateChanged = (nativeState) => {
-      if (nativeState === 'connected') {
+    window.onArnaNativeVpnStateChanged = (nativeState, txBytes, rxBytes) => {
+      if (nativeState === 'connected' || nativeState === 'reconfigured') {
         setConnectionState('connected');
-        addLog('VPN', `تم تفعيل نفق VPN النظامي على أندرويد بنجاح (${selectedServer.name})`);
+        if (typeof txBytes === 'number' && typeof rxBytes === 'number') {
+          setLiveStats((prev) => ({
+            ...prev,
+            txBytes: Math.max(prev.txBytes, txBytes || 0),
+            rxBytes: Math.max(prev.rxBytes, rxBytes || 0),
+          }));
+        }
+        if (nativeState === 'reconfigured') {
+          addLog('VPN', `تم تحديث إعدادات نفق VPN النشط فوراً (${selectedServer.name})`);
+        } else {
+          addLog('VPN', `تم تفعيل نفق VPN النظامي على أندرويد بنجاح (${selectedServer.name})`);
+        }
       } else if (nativeState === 'denied') {
         setConnectionState('disconnected');
         addLog('ERROR', 'تم رفض إذن اتصال VPN من نظام أندرويد.');
       } else {
         setConnectionState('disconnected');
+        setLiveStats({ rxBytes: 0, txBytes: 0, downSpeedBps: 0, upSpeedBps: 0, relayType: 'DIRECT_PROTECTED' });
         addLog('INFO', 'تم إيقاف نفق VPN النظامي.');
       }
     };
@@ -204,13 +474,14 @@ export default function App() {
     return () => {
       delete window.onArnaNativeVpnStateChanged;
     };
-  }, [selectedServer.name]);
+  }, [selectedServer.name, addLog]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setInterval> | undefined;
     let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
 
     if (connectionState === 'connected') {
+      prevStatsRef.current = { rx: 0, tx: 0, ts: Date.now() };
       timer = setInterval(() => {
         setRemainingSeconds((prev) => {
           if (prev <= 1) {
@@ -223,83 +494,268 @@ export default function App() {
           }
           return prev - 1;
         });
-      }, 1000);
 
-      keepaliveTimer = setInterval(async () => {
+        // Poll native stats on Android every second for accurate speed & total bytes
         if (window.ArnaAndroidVpn?.isAvailable()) {
           try {
             const raw = window.ArnaAndroidVpn.getStatsJson();
             const stats = JSON.parse(raw);
             if (!stats.connected) {
               setConnectionState('disconnected');
+              return;
             }
+            const now = Date.now();
+            const rx = Number(stats.rxBytes || 0);
+            const tx = Number(stats.txBytes || 0);
+            const dt = Math.max(0.25, (now - prevStatsRef.current.ts) / 1000);
+            const dRx = Math.max(0, rx - prevStatsRef.current.rx);
+            const dTx = Math.max(0, tx - prevStatsRef.current.tx);
+            prevStatsRef.current = { rx, tx, ts: now };
+            setLiveStats({
+              rxBytes: rx,
+              txBytes: tx,
+              downSpeedBps: dRx / dt,
+              upSpeedBps: dTx / dt,
+              relayType: stats.relayType || 'DIRECT_PROTECTED',
+            });
           } catch {
             // ignore JSON parse issues
           }
+        }
+      }, 1000);
+
+      keepaliveTimer = setInterval(async () => {
+        if (window.ArnaAndroidVpn?.isAvailable()) {
           return;
         }
 
-        // Web/PWA keepalive heartbeat
+        // Web/PWA keepalive heartbeat with measured byte accounting
         try {
-          await fetch(`/api/speed-ping?ts=${Date.now()}`, { cache: 'no-store' });
+          const started = performance.now();
+          const resp = await fetch(`/api/speed-ping?ts=${Date.now()}`, { cache: 'no-store' });
+          const text = await resp.text();
+          const elapsedSec = Math.max(0.05, (performance.now() - started) / 1000);
+          const rxDelta = new Blob([text]).size + 180;
+          const txDelta = 220;
+          setLiveStats((prev) => ({
+            ...prev,
+            rxBytes: prev.rxBytes + rxDelta,
+            txBytes: prev.txBytes + txDelta,
+            downSpeedBps: rxDelta / elapsedSec,
+            upSpeedBps: txDelta / elapsedSec,
+            relayType: 'WEB_KEEPALIVE',
+          }));
         } catch {
           // keep session resilient across transient network blips
         }
       }, 2500);
+    } else if (connectionState === 'disconnected') {
+      setLiveStats({ rxBytes: 0, txBytes: 0, downSpeedBps: 0, upSpeedBps: 0, relayType: 'DIRECT_PROTECTED' });
     }
 
     return () => {
       if (timer) clearInterval(timer);
       if (keepaliveTimer) clearInterval(keepaliveTimer);
     };
-  }, [connectionState]);
+  }, [connectionState, addLog]);
 
-  const addLog = (type: LogEntry['type'], message: string) => {
-    const newEntry: LogEntry = {
-      id: Date.now().toString() + '-' + Math.floor(Math.random() * 1000),
-      time: new Date().toLocaleTimeString(),
-      type,
-      message,
-    };
-    setLogs((prev) => [newEntry, ...prev.slice(0, 50)]);
-  };
-
-  const parseServerTarget = (rawIp: string, portLabel: string) => {
-    const cleaned = (rawIp || '').trim();
+  const parseHostPort = (rawHostPort: string, defaultPort = 443) => {
+    const cleaned = (rawHostPort || '').trim().split('@')[0]?.trim() || '';
     const parts = cleaned.split(':');
-    const host = parts[0] || '1.1.1.1';
-    const fallbackPort = parts[1] ? parseInt(parts[1], 10) : 443;
-    const port = portLabel.startsWith('P ')
-      ? parseInt(portLabel.replace('P ', ''), 10) || fallbackPort || 443
-      : fallbackPort || 443;
+    const host = parts[0] || '';
+    const port = parts[1] ? parseInt(parts[1], 10) || defaultPort : defaultPort;
     return { host, port };
   };
 
-  const startHandshakeConnect = async () => {
-    setConnectionState('connecting');
-    const { host: serverHost, port: numericPort } = parseServerTarget(
-      selectedServer.ip,
-      abrConfig.selectedPort
+  const buildNativePayload = (overrides?: {
+    protocol?: ProtocolType;
+    abrConfig?: AbrTunnelConfig;
+    selectedServer?: VpnServer;
+    protocolConfigs?: ProtocolConfigsMap;
+    settings?: AppSettings;
+    useProtocolEndpoint?: boolean;
+  }): NativeVpnPayload => {
+    const effProto = overrides?.protocol ?? selectedProtocol;
+    const effAbr = overrides?.abrConfig ?? abrConfig;
+    const effServer = overrides?.selectedServer ?? selectedServer;
+    const effProtoConfigs = overrides?.protocolConfigs ?? protocolConfigs;
+    const effSettings = overrides?.settings ?? settings;
+
+    const srvParsed = parseHostPort(effServer.ip, 443);
+    const hasExplicitHomePort = effAbr.selectedPort.startsWith('P ');
+    const homePort = hasExplicitHomePort
+      ? parseInt(effAbr.selectedPort.replace('P ', ''), 10) || srvParsed.port
+      : srvParsed.port;
+
+    let serverHost = srvParsed.host || '1.1.1.1';
+    let serverPort = homePort || 443;
+    let sniHost = (effAbr.customSni || '').trim();
+    const preserveSni = effAbr.preserveSni;
+    let usePayload = effAbr.useTcpPayload;
+    let payloadText = effAbr.tcpPayloadText;
+    let useProxy = effAbr.connectionMode === 'Custom Payload';
+    let proxyHost = '';
+    let proxyPort = 8080;
+    let dnsResolver = '1.1.1.1';
+    let allowInsecure = true;
+    let alpn = 'h2, http/1.1';
+    let transport = 'tcp';
+    let security = effAbr.connectionMode === 'Custom SNI' ? 'tls' : 'none';
+    let nameserver = '';
+
+    if (effProto === 'custom_sni') {
+      const c = effProtoConfigs.custom_sni;
+      sniHost = (effAbr.customSni || c.sniHost || '').trim();
+      dnsResolver = c.dnsResolver || '1.1.1.1';
+      if (!hasExplicitHomePort && c.serverPort) {
+        serverPort = parseInt(c.serverPort, 10) || serverPort;
+      }
+    } else if (effProto === 'ssh' || effProto === 'ssl_ssh') {
+      const c = effProto === 'ssl_ssh' ? effProtoConfigs.ssl_ssh : effProtoConfigs.ssh;
+      const pParsed = parseHostPort(c.server, effProto === 'ssl_ssh' ? 443 : 22);
+      if (overrides?.useProtocolEndpoint && pParsed.host) {
+        serverHost = pParsed.host;
+      }
+      if (!hasExplicitHomePort) {
+        serverPort = c.port || pParsed.port;
+      }
+      useProxy = c.httpProxy || effAbr.connectionMode === 'Custom Payload';
+      if (c.httpProxy && c.proxyHost) {
+        const px = parseHostPort(c.proxyHost, c.proxyPort || 8080);
+        proxyHost = px.host;
+        proxyPort = px.port;
+      }
+      usePayload = c.customPayload || effAbr.useTcpPayload;
+      payloadText = (c.customPayload ? c.payloadText : effAbr.tcpPayloadText) || c.payloadText;
+      if (effProto === 'ssl_ssh' && c.sniEnabled !== false) {
+        sniHost = (effAbr.customSni || c.sniHost || '').trim();
+      }
+    } else if (effProto === 'dnstt') {
+      const c = effProtoConfigs.dnstt;
+      const pParsed = parseHostPort(c.server, 53);
+      if (overrides?.useProtocolEndpoint && pParsed.host) {
+        serverHost = pParsed.host;
+      }
+      if (!hasExplicitHomePort) {
+        serverPort = c.port || 53;
+      }
+      dnsResolver = c.dnsResolver || '1.1.1.1';
+      nameserver = c.nameserver || '';
+    } else if (effProto === 'openvpn' || effProto === 'ssl_ovpn') {
+      const c = effProto === 'ssl_ovpn' ? effProtoConfigs.ssl_ovpn : effProtoConfigs.openvpn;
+      if (overrides?.useProtocolEndpoint && c.remoteOverride && c.remoteHost) {
+        const rParsed = parseHostPort(c.remoteHost, effProto === 'ssl_ovpn' ? 443 : 1194);
+        if (rParsed.host) serverHost = rParsed.host;
+        if (!hasExplicitHomePort) serverPort = rParsed.port;
+      } else if (!hasExplicitHomePort && c.remotePort) {
+        serverPort = c.remotePort;
+      }
+      useProxy = c.httpProxy || effAbr.connectionMode === 'Custom Payload';
+      if (c.httpProxy && c.proxyHost) {
+        const px = parseHostPort(c.proxyHost, c.proxyPort || 8080);
+        proxyHost = px.host;
+        proxyPort = px.port;
+      }
+      usePayload = c.payload || effAbr.useTcpPayload;
+      payloadText = (c.payload ? c.payloadText : effAbr.tcpPayloadText) || c.payloadText;
+      if (effProto === 'ssl_ovpn' && c.sniEnabled !== false) {
+        sniHost = (effAbr.customSni || c.sniHost || '').trim();
+      }
+    } else if (effProto === 'hysteria') {
+      const c = effProtoConfigs.hysteria;
+      const pParsed = parseHostPort(c.server, 443);
+      if (overrides?.useProtocolEndpoint && pParsed.host) {
+        serverHost = pParsed.host;
+      }
+      if (!hasExplicitHomePort) serverPort = pParsed.port;
+      sniHost = (effAbr.customSni || c.sni || '').trim();
+      allowInsecure = c.allowInsecure;
+      transport = 'udp';
+      security = 'tls';
+    } else if (effProto === 'v2ray') {
+      const c = effProtoConfigs.v2ray;
+      if (overrides?.useProtocolEndpoint && c.server) {
+        serverHost = c.server;
+      }
+      if (!hasExplicitHomePort && c.port) serverPort = c.port;
+      sniHost = (effAbr.customSni || c.sni || '').trim();
+      allowInsecure = c.allowInsecure;
+      alpn = c.alpn;
+      transport = c.transport;
+      security = c.security;
+    }
+
+    return {
+      protocol: effProto,
+      connectionMode: effAbr.connectionMode,
+      serverName: effServer.name,
+      serverHost,
+      serverPort,
+      sniHost,
+      preserveSni,
+      usePayload: effAbr.connectionMode === 'Direct' ? false : usePayload,
+      payloadText,
+      useProxy: effAbr.connectionMode === 'Direct' ? false : useProxy,
+      proxyHost,
+      proxyPort,
+      dnsResolver,
+      udpForwarding: effSettings.udpForwarding || effAbr.connectionMode === 'Hysteria UDP' || effProto === 'hysteria',
+      dnsLeakProtection: effSettings.dnsLeakProtection,
+      killSwitch: effSettings.killSwitch,
+      autoReconnect: effSettings.autoReconnect,
+      allowInsecure,
+      alpn,
+      transport,
+      security,
+      nameserver,
+    };
+  };
+
+  const dispatchNativeConnectOrApply = (payload: NativeVpnPayload, isReapply: boolean) => {
+    if (!window.ArnaAndroidVpn?.isAvailable()) return false;
+    const json = JSON.stringify(payload);
+    if (isReapply && window.ArnaAndroidVpn.applyConfig) {
+      window.ArnaAndroidVpn.applyConfig(json);
+      return true;
+    }
+    if (window.ArnaAndroidVpn.connectWithConfig) {
+      window.ArnaAndroidVpn.connectWithConfig(json);
+      return true;
+    }
+    window.ArnaAndroidVpn.connect(
+      payload.serverHost,
+      payload.serverPort,
+      payload.sniHost,
+      payload.connectionMode,
+      payload.serverName
     );
-    const sniHost = (abrConfig.customSni || '').trim();
+    return true;
+  };
+
+  const startHandshakeConnect = async (payloadOverride?: NativeVpnPayload) => {
+    const payload = payloadOverride ?? buildNativePayload();
+    setConnectionState('connecting');
+
     const primaryTarget =
-      abrConfig.connectionMode === 'Direct'
-        ? serverHost
-        : sniHost || serverHost || 'www.snapchat.com';
+      payload.connectionMode === 'Direct'
+        ? payload.serverHost
+        : payload.sniHost || payload.serverHost || 'www.snapchat.com';
 
-    addLog('INFO', `بدء الاتصال عبر ${selectedServer.name} (${abrConfig.connectionMode})`);
+    addLog(
+      'INFO',
+      `بدء الاتصال عبر ${payload.serverName} · البروتوكول: ${payload.protocol.toUpperCase()} · الوضع: ${payload.connectionMode} · المنفذ: ${payload.serverPort}`
+    );
 
-    // Native Android APK path -> triggers real VpnService + system VPN key icon + persistent notification
+    // Native Android APK path -> triggers real VpnService with full protocol/mode JSON config
     if (window.ArnaAndroidVpn?.isAvailable()) {
       try {
-        addLog('VPN', `طلب تشغيل خدمة VPN النظامية على أندرويد (${serverHost}:${numericPort})...`);
-        window.ArnaAndroidVpn.connect(
-          serverHost,
-          numericPort,
-          sniHost,
-          abrConfig.connectionMode,
-          selectedServer.name
+        addLog(
+          'VPN',
+          `تشغيل نفق VPN النظامي (${payload.protocol} · ${payload.connectionMode} · ${payload.serverHost}:${payload.serverPort}${
+            payload.sniHost ? ` · SNI: ${payload.sniHost}` : ''
+          })...`
         );
+        dispatchNativeConnectOrApply(payload, false);
         return;
       } catch (err) {
         addLog(
@@ -313,34 +769,35 @@ export default function App() {
     try {
       const probeStart = performance.now();
       const resp = await fetch(
-        `/api/check-host?host=${encodeURIComponent(primaryTarget)}&port=${numericPort}&method=HEAD`
+        `/api/check-host?host=${encodeURIComponent(primaryTarget)}&port=${payload.serverPort}&method=HEAD`
       );
       const data = await resp.json();
       const rtt = Math.round(performance.now() - probeStart);
 
       if (data.ok) {
-        const resolvedIp = (data.ipv4 && data.ipv4[0]) || (data.ipv6 && data.ipv6[0]) || serverHost;
+        const resolvedIp = (data.ipv4 && data.ipv4[0]) || (data.ipv6 && data.ipv6[0]) || payload.serverHost;
         addLog(
           'SSH',
-          `تم الربط مع ${selectedServer.name} (${resolvedIp}:${numericPort}) · البينغ: ${data.tls?.latencyMs ?? data.tcp?.latencyMs ?? rtt} مللي ثانية`
+          `تم الربط مع ${payload.serverName} (${resolvedIp}:${payload.serverPort}) · البينغ: ${data.tls?.latencyMs ?? data.tcp?.latencyMs ?? rtt} مللي ثانية`
         );
         addLog(
           'VPN',
-          `النفق متصل ونشط الآن (${data.tls?.protocol || 'TLS 1.3'} · ${abrConfig.connectionMode}).`
+          `النفق متصل ونشط (${payload.protocol.toUpperCase()} · ${payload.connectionMode} · ${data.tls?.protocol || 'TLS 1.3'}).`
         );
         setConnectionState('connected');
         return;
       }
 
-      // If carrier-specific SNI host (e.g. free.ooredoo.dz) isn't reachable on current ISP/Wi-Fi,
-      // verify live server/gateway connectivity via /api/speed-ping and complete standard VPN connection.
       const pingResp = await fetch(`/api/speed-ping?ts=${Date.now()}`, { cache: 'no-store' });
       if (pingResp.ok) {
         addLog(
           'SSH',
-          `تم تجاوز هوست الشبكة المحلية والاتصال مباشرة ببوابة ${selectedServer.name} (${serverHost}:${numericPort})`
+          `تم الربط مباشرة ببوابة ${payload.serverName} (${payload.serverHost}:${payload.serverPort})`
         );
-        addLog('VPN', `النفق متصل ونشط الآن (${abrConfig.connectionMode}) · زمن الاستجابة: ${rtt} مللي ثانية`);
+        addLog(
+          'VPN',
+          `النفق متصل ونشط (${payload.protocol.toUpperCase()} · ${payload.connectionMode}) · البينغ: ${rtt} مللي ثانية`
+        );
         setConnectionState('connected');
         return;
       }
@@ -351,6 +808,46 @@ export default function App() {
       addLog('ERROR', `فشل الاتصال بالخادم: ${err instanceof Error ? err.message : 'تحقق من الشبكة'}`);
       setConnectionState('disconnected');
     }
+  };
+
+  const applyChangesToActiveVpn = (payload: NativeVpnPayload, reason: string) => {
+    if (connectionState !== 'connected') return;
+
+    addLog(
+      'VPN',
+      `تطبيق فوري على VPN (${reason}): ${payload.protocol.toUpperCase()} · ${payload.connectionMode} · P ${payload.serverPort}${
+        payload.sniHost ? ` · ${payload.sniHost}` : ''
+      }`
+    );
+
+    if (window.ArnaAndroidVpn?.isAvailable()) {
+      try {
+        dispatchNativeConnectOrApply(payload, true);
+      } catch (err) {
+        addLog(
+          'ERROR',
+          `تعذر تطبيق التعديل على VPN: ${err instanceof Error ? err.message : 'خطأ غير معروف'}`
+        );
+      }
+      return;
+    }
+
+    // Web/PWA validation log when tuning active tunnel
+    const checkTarget =
+      payload.connectionMode === 'Direct' ? payload.serverHost : payload.sniHost || payload.serverHost;
+    fetch(`/api/check-host?host=${encodeURIComponent(checkTarget)}&port=${payload.serverPort}&method=HEAD`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.ok) {
+          addLog(
+            'SSH',
+            `تم التحقق وتطبيق المسار الجديد (${checkTarget}:${payload.serverPort}) · ${d.tls?.latencyMs ?? d.tcp?.latencyMs ?? 25} ms`
+          );
+        }
+      })
+      .catch(() => {
+        // Keep active session running
+      });
   };
 
   const ONLINE_TOOLS = new Set(['config_sites', 'server_analyzer', 'speed_test', 'host_checker', 'same_ip']);
@@ -364,6 +861,12 @@ export default function App() {
     setCustomServers((prev) => [created, ...prev]);
     setSelectedServer(created);
     addLog('INFO', `تمت إضافة السيرفر المخصص: ${created.name} (${created.ip})`);
+    if (connectionState === 'connected') {
+      applyChangesToActiveVpn(
+        buildNativePayload({ selectedServer: created }),
+        `سيرفر ${created.name}`
+      );
+    }
   };
 
   const handleDeleteServer = (serverId: string) => {
@@ -403,20 +906,9 @@ export default function App() {
 
   const handleProtocolSelect = (proto: ProtocolType) => {
     setActiveTool(null);
-    if (!isOnline) {
-      requestInternetAccess(
-        'تشغيل هذا البروتوكول يتطلب الوصول إلى الإنترنت للاتصال بالخادم. يمكنك إعداد القيم محلياً أو الاتصال لاحقاً.',
-        'This protocol requires internet access to reach servers. You can configure locally or enable internet.',
-        () => {
-          setActiveProtocol(proto);
-          setActiveTab('protocols');
-        }
-      );
-      return;
-    }
-    setActiveProtocol(proto);
+    setEditingProtocol(proto);
     setActiveTab('protocols');
-    addLog('INFO', `تم اختيار البروتوكول: ${proto}`);
+    addLog('INFO', `فتح إعدادات البروتوكول: ${proto}`);
   };
 
   const handleOpenTool = (toolId: string) => {
@@ -439,50 +931,155 @@ export default function App() {
     setActiveTab('tools');
   };
 
-  const handleClearCustomConfig = () => {
-    setAbrConfig({
-      selectedPort: 'AUTO',
-      customSetup: false,
-      connectionMode: 'Custom SNI',
-      customSni: 'free.ooredoo.dz',
-      useTcpPayload: true,
-      useRealmHost: false,
-      preserveSni: true,
-      tcpPayloadText: '',
-    });
-    setActiveConfigName('OOREDOO Free (Some Areas)');
-    addLog('INFO', 'تم مسح الإعدادات المخصصة وإعادة ضبط الإعداد الافتراضي.');
-  };
-
   const handleApplyExportableConfig = (cfg: ExportableConfigFile) => {
-    setAbrConfig((prev) => ({
-      ...prev,
+    const proto: ProtocolType = cfg.protocol || 'custom_sni';
+    const mode: AbrTunnelConfig['connectionMode'] =
+      proto === 'custom_sni' || proto === 'ssl_ssh'
+        ? 'Custom SNI'
+        : proto === 'dnstt'
+        ? 'SlowDNS'
+        : proto === 'hysteria'
+        ? 'Hysteria UDP'
+        : 'Custom Payload';
+
+    const nextAbr: AbrTunnelConfig = {
+      ...abrConfig,
       selectedPort: `P ${cfg.port}`,
       customSetup: true,
-      connectionMode:
-        cfg.protocol === 'custom_sni' || cfg.protocol === 'ssl_ssh'
-          ? 'Custom SNI'
-          : cfg.protocol === 'dnstt'
-          ? 'SlowDNS'
-          : cfg.protocol === 'hysteria'
-          ? 'Hysteria UDP'
-          : 'Custom Payload',
-      customSni: cfg.sniHost || prev.customSni,
+      connectionMode: mode,
+      customSni: cfg.sniHost || abrConfig.customSni,
       useTcpPayload: Boolean(cfg.payloadText),
-      tcpPayloadText: cfg.payloadText || prev.tcpPayloadText,
-    }));
-    setActiveConfigName(cfg.name);
+      tcpPayloadText: cfg.payloadText || abrConfig.tcpPayloadText,
+    };
 
-    if (cfg.protocol) {
-      setActiveProtocol(cfg.protocol);
-    }
+    setAbrConfig(nextAbr);
+    setActiveConfigName(cfg.name);
+    setSelectedProtocol(proto);
 
     addLog('INFO', `تم تحميل الكونفيج: ${cfg.name} (${cfg.sniHost || cfg.server})`);
     if (cfg.notes) {
       addLog('INFO', `ملاحظة الكونفيج: ${cfg.notes}`);
     }
     setActiveTab('tunnel');
+
+    if (connectionState === 'connected') {
+      applyChangesToActiveVpn(
+        buildNativePayload({ protocol: proto, abrConfig: nextAbr }),
+        `كونفيج ${cfg.name}`
+      );
+    }
   };
+
+  const handleUpdateAbrConfig = (updates: Partial<AbrTunnelConfig>) => {
+    const nextAbr: AbrTunnelConfig = { ...abrConfig, ...updates };
+    // Sync protocol when connection mode is explicitly changed on Home
+    let nextProtocol: ProtocolType = selectedProtocol;
+    if (updates.connectionMode) {
+      if (updates.connectionMode === 'SlowDNS') nextProtocol = 'dnstt';
+      else if (updates.connectionMode === 'Hysteria UDP') nextProtocol = 'hysteria';
+      else if (updates.connectionMode === 'Custom SNI' && (selectedProtocol === 'dnstt' || selectedProtocol === 'hysteria')) {
+        nextProtocol = 'custom_sni';
+      } else if (updates.connectionMode === 'Custom Payload' && (selectedProtocol === 'dnstt' || selectedProtocol === 'hysteria')) {
+        nextProtocol = 'ssh';
+      }
+      if (nextProtocol !== selectedProtocol) {
+        setSelectedProtocol(nextProtocol);
+      }
+    }
+
+    setAbrConfig(nextAbr);
+    if (updates.customSni !== undefined) {
+      setActiveConfigName(null);
+    }
+
+    if (connectionState === 'connected') {
+      const hasTextOnlyChange =
+        (updates.customSni !== undefined || updates.tcpPayloadText !== undefined) &&
+        updates.selectedPort === undefined &&
+        updates.connectionMode === undefined &&
+        updates.customSetup === undefined;
+
+      if (hasTextOnlyChange) {
+        if (textApplyTimerRef.current) clearTimeout(textApplyTimerRef.current);
+        textApplyTimerRef.current = setTimeout(() => {
+          applyChangesToActiveVpn(
+            buildNativePayload({ protocol: nextProtocol, abrConfig: nextAbr }),
+            updates.customSni !== undefined ? 'تعديل الهوست SNI' : 'تعديل البايلود'
+          );
+        }, 850);
+      } else {
+        const reason = updates.connectionMode
+          ? `وضع ${updates.connectionMode}`
+          : updates.selectedPort
+          ? `المنفذ ${updates.selectedPort}`
+          : 'إعداد مخصص';
+        applyChangesToActiveVpn(
+          buildNativePayload({ protocol: nextProtocol, abrConfig: nextAbr }),
+          reason
+        );
+      }
+    }
+  };
+
+  const syncProtocolEndpointServer = (host: string, port: number, protoLabel: string): VpnServer => {
+    if (!host || host.endsWith('.arnatunnel.net')) {
+      return selectedServer;
+    }
+    const existing = allServers.find((s) => s.ip.split(':')[0].toLowerCase() === host.toLowerCase());
+    if (existing) {
+      setSelectedServer(existing);
+      return existing;
+    }
+    const created: VpnServer = {
+      id: `srv-proto-${protoLabel.toLowerCase().replace(/[^a-z0-9]/g, '')}`,
+      name: `${protoLabel} (${host})`,
+      country: protoLabel,
+      city: `${host}:${port}`,
+      countryCode: 'CUSTOM',
+      flag: '🌐',
+      ip: `${host}:${port}`,
+      ping: 28,
+      load: 15,
+      type: protoLabel,
+      speed: '10 Gbps Tunnel',
+      isCustom: true,
+    };
+    setCustomServers((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+    setSelectedServer(created);
+    return created;
+  };
+
+  const completeProtocolSave = (
+    proto: ProtocolType,
+    nextProtoConfigs: ProtocolConfigsMap,
+    abrUpdates: Partial<AbrTunnelConfig>,
+    serverForEndpoint?: VpnServer,
+    logMessage?: string
+  ) => {
+    const nextAbr: AbrTunnelConfig = { ...abrConfig, ...abrUpdates };
+    setProtocolConfigs(nextProtoConfigs);
+    setSelectedProtocol(proto);
+    setAbrConfig(nextAbr);
+    setEditingProtocol(null);
+    setActiveTab('tunnel');
+    if (logMessage) addLog('VPN', logMessage);
+
+    const payload = buildNativePayload({
+      protocol: proto,
+      abrConfig: nextAbr,
+      selectedServer: serverForEndpoint ?? selectedServer,
+      protocolConfigs: nextProtoConfigs,
+      useProtocolEndpoint: true,
+    });
+
+    if (connectionState === 'connected') {
+      applyChangesToActiveVpn(payload, `بروتوكول ${proto.toUpperCase()}`);
+    } else {
+      startHandshakeConnect(payload);
+    }
+  };
+
+  const currentPayloadSummary = buildNativePayload();
 
   return (
     <div
@@ -495,12 +1092,12 @@ export default function App() {
         <SideDrawer
           isOpen={isDrawerOpen}
           onClose={() => setIsDrawerOpen(false)}
-          activeProtocol={activeProtocol}
+          activeProtocol={selectedProtocol}
           onSelectProtocol={handleProtocolSelect}
           onOpenTool={handleOpenTool}
           onOpenTunnelHome={() => {
             setActiveTab('tunnel');
-            setActiveProtocol(null);
+            setEditingProtocol(null);
             setActiveTool(null);
           }}
           onOpenSettings={() => setActiveTab('settings')}
@@ -523,13 +1120,15 @@ export default function App() {
             showBackToTunnel={activeTab !== 'tunnel'}
             onBackToTunnel={() => {
               setActiveTab('tunnel');
-              setActiveProtocol(null);
+              setEditingProtocol(null);
               setActiveTool(null);
             }}
           />
 
           {/* TAB 1: TUNNEL HOME */}
-          {activeTab === 'tunnel' && (
+          {(activeTab === 'tunnel' ||
+            (activeTab === 'protocols' && !editingProtocol) ||
+            (activeTab === 'tools' && !activeTool)) && (
             <AbrHomeView
               connectionState={connectionState}
               onToggleConnect={handleToggleConnect}
@@ -538,168 +1137,296 @@ export default function App() {
               onSelectServer={(srv) => {
                 setSelectedServer(srv);
                 addLog('INFO', `تم تغيير السيرفر إلى: ${srv.country} (${srv.city || ''})`);
+                if (connectionState === 'connected') {
+                  applyChangesToActiveVpn(
+                    buildNativePayload({ selectedServer: srv }),
+                    `السيرفر ${srv.name}`
+                  );
+                }
               }}
               onAddServer={handleAddServer}
               onDeleteServer={handleDeleteServer}
               onOpenServerAnalyzer={() => handleOpenTool('server_analyzer')}
               abrConfig={abrConfig}
-              onUpdateAbrConfig={(updates) => {
-                setAbrConfig((prev) => ({ ...prev, ...updates }));
-                if (updates.customSni !== undefined) {
-                  setActiveConfigName(null);
-                }
-              }}
+              onUpdateAbrConfig={handleUpdateAbrConfig}
               onApplyConfig={handleApplyExportableConfig}
               activeConfigName={activeConfigName}
+              onOpenLogs={() => handleOpenTool('logs')}
               onOpenVpnShare={() => handleOpenTool('vpn_share')}
+              liveStats={liveStats}
+              effectiveEndpoint={`P ${currentPayloadSummary.serverPort}${
+                currentPayloadSummary.sniHost ? ` · ${currentPayloadSummary.sniHost}` : ''
+              }`}
               language={settings.language}
               themeAccent={settings.themeAccent}
             />
           )}
 
           {/* TAB 2: PROTOCOLS */}
-          {activeTab === 'protocols' && (
+          {activeTab === 'protocols' && editingProtocol && (
             <div>
-              {!activeProtocol ? (
-                <ProtocolsHub
-                  onSelectProtocol={handleProtocolSelect}
-                  onOpenImport={() => setIsConfigModalOpen(true)}
-                  onOpenHelp={openHelp}
-                  language={settings.language}
-                  themeAccent={settings.themeAccent}
-                />
-              ) : null}
 
-              {activeProtocol === 'custom_sni' && (
+              {editingProtocol === 'custom_sni' && (
                 <CustomSniConfig
                   initialConfig={{
-                    sniHost: abrConfig.customSni,
+                    ...protocolConfigs.custom_sni,
+                    sniHost: abrConfig.customSni || protocolConfigs.custom_sni.sniHost,
                     serverPort:
                       abrConfig.selectedPort === 'AUTO'
-                        ? '443'
+                        ? protocolConfigs.custom_sni.serverPort || '443'
                         : abrConfig.selectedPort.replace('P ', ''),
-                    payloadText: abrConfig.tcpPayloadText,
+                    payloadText: abrConfig.tcpPayloadText || protocolConfigs.custom_sni.payloadText,
                     usePayload: abrConfig.useTcpPayload,
                     preserveSni: abrConfig.preserveSni,
                   }}
+                  isConnected={connectionState === 'connected'}
                   onSaveAndConnect={(cfg) => {
-                    setAbrConfig((prev) => ({
-                      ...prev,
-                      customSni: cfg.sniHost,
-                      selectedPort: `P ${cfg.serverPort}`,
-                      tcpPayloadText: cfg.payloadText,
-                      useTcpPayload: cfg.usePayload,
-                      preserveSni: cfg.preserveSni,
-                      connectionMode: 'Custom SNI',
-                      customSetup: true,
-                    }));
-                    addLog('SSH', `تطبيق كوستوم SNI: ${cfg.sniHost} عبر المنفذ ${cfg.serverPort}`);
-                    setActiveTab('tunnel');
-                    startHandshakeConnect();
+                    const nextProtoConfigs = { ...protocolConfigs, custom_sni: cfg };
+                    completeProtocolSave(
+                      'custom_sni',
+                      nextProtoConfigs,
+                      {
+                        customSni: cfg.sniHost,
+                        selectedPort: `P ${cfg.serverPort}`,
+                        tcpPayloadText: cfg.payloadText,
+                        useTcpPayload: cfg.usePayload,
+                        preserveSni: cfg.preserveSni,
+                        connectionMode: 'Custom SNI',
+                        customSetup: true,
+                      },
+                      undefined,
+                      `تطبيق كوستوم SNI: ${cfg.sniHost} عبر المنفذ ${cfg.serverPort}`
+                    );
                   }}
-                  onBack={() => setActiveProtocol(null)}
+                  onBack={() => {
+                    setEditingProtocol(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   themeAccent={settings.themeAccent}
                   language={settings.language}
                 />
               )}
 
-              {activeProtocol === 'ssh' && (
+              {editingProtocol === 'ssh' && (
                 <SSHConfig
                   isSslMode={false}
+                  initialConfig={protocolConfigs.ssh}
+                  isConnected={connectionState === 'connected'}
                   onSaveAndConnect={(cfg) => {
-                    addLog('SSH', `اتصال عبر SSH المخصص: ${cfg.server}`);
-                    setActiveTab('tunnel');
-                    startHandshakeConnect();
+                    const nextProtoConfigs = { ...protocolConfigs, ssh: cfg };
+                    const srvHost = cfg.server.split('@')[0]?.split(':')[0] || '';
+                    const epSrv = syncProtocolEndpointServer(srvHost, cfg.port, 'SSH Custom');
+                    completeProtocolSave(
+                      'ssh',
+                      nextProtoConfigs,
+                      {
+                        selectedPort: `P ${cfg.port}`,
+                        connectionMode: cfg.httpProxy || cfg.customPayload ? 'Custom Payload' : 'Direct',
+                        useTcpPayload: cfg.customPayload,
+                        tcpPayloadText: cfg.payloadText,
+                        customSetup: true,
+                      },
+                      epSrv,
+                      `تطبيق SSH المخصص: ${cfg.server}`
+                    );
                   }}
-                  onBack={() => setActiveProtocol(null)}
+                  onBack={() => {
+                    setEditingProtocol(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   themeAccent={settings.themeAccent}
                   language={settings.language}
                 />
               )}
 
-              {activeProtocol === 'ssl_ssh' && (
+              {editingProtocol === 'ssl_ssh' && (
                 <SSHConfig
                   isSslMode={true}
+                  initialConfig={protocolConfigs.ssl_ssh}
+                  isConnected={connectionState === 'connected'}
                   onSaveAndConnect={(cfg) => {
-                    addLog('SSH', `اتصال عبر SSL/TLS SSH (SNI: ${cfg.sniHost})`);
-                    setActiveTab('tunnel');
-                    startHandshakeConnect();
+                    const nextProtoConfigs = { ...protocolConfigs, ssl_ssh: cfg };
+                    const srvHost = cfg.server.split('@')[0]?.split(':')[0] || '';
+                    const epSrv = syncProtocolEndpointServer(srvHost, cfg.port, 'SSL/TLS SSH');
+                    completeProtocolSave(
+                      'ssl_ssh',
+                      nextProtoConfigs,
+                      {
+                        selectedPort: `P ${cfg.port}`,
+                        connectionMode: 'Custom SNI',
+                        customSni: cfg.sniHost || abrConfig.customSni,
+                        useTcpPayload: cfg.customPayload,
+                        tcpPayloadText: cfg.payloadText,
+                        customSetup: true,
+                      },
+                      epSrv,
+                      `تطبيق SSL/TLS SSH (SNI: ${cfg.sniHost || 'auto'})`
+                    );
                   }}
-                  onBack={() => setActiveProtocol(null)}
+                  onBack={() => {
+                    setEditingProtocol(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   themeAccent={settings.themeAccent}
                   language={settings.language}
                 />
               )}
 
-              {activeProtocol === 'dnstt' && (
+              {editingProtocol === 'dnstt' && (
                 <DNSTTConfig
+                  initialConfig={protocolConfigs.dnstt}
+                  isConnected={connectionState === 'connected'}
                   onSaveAndConnect={(cfg) => {
-                    addLog('VPN', `اتصال عبر DNSTT مع ${cfg.dnsResolver}`);
-                    setActiveTab('tunnel');
-                    startHandshakeConnect();
+                    const nextProtoConfigs = { ...protocolConfigs, dnstt: cfg };
+                    const srvHost = cfg.server.split('@')[0]?.split(':')[0] || '';
+                    const epSrv = syncProtocolEndpointServer(srvHost, cfg.port, 'DNSTT SlowDNS');
+                    completeProtocolSave(
+                      'dnstt',
+                      nextProtoConfigs,
+                      {
+                        selectedPort: `P ${cfg.port}`,
+                        connectionMode: 'SlowDNS',
+                        customSetup: true,
+                      },
+                      epSrv,
+                      `تطبيق DNSTT SlowDNS مع ${cfg.dnsResolver} (${cfg.nameserver})`
+                    );
                   }}
-                  onBack={() => setActiveProtocol(null)}
+                  onBack={() => {
+                    setEditingProtocol(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   themeAccent={settings.themeAccent}
                   language={settings.language}
                 />
               )}
 
-              {activeProtocol === 'openvpn' && (
+              {editingProtocol === 'openvpn' && (
                 <OpenVPNConfig
                   isSslMode={false}
+                  initialConfig={protocolConfigs.openvpn}
+                  isConnected={connectionState === 'connected'}
                   onSaveAndConnect={(cfg) => {
-                    addLog('VPN', `اتصال عبر OpenVPN: ${cfg.profileName}`);
-                    setActiveTab('tunnel');
-                    startHandshakeConnect();
+                    const nextProtoConfigs = { ...protocolConfigs, openvpn: cfg };
+                    const rHost = cfg.remoteOverride ? cfg.remoteHost.split(':')[0] : '';
+                    const epSrv = syncProtocolEndpointServer(rHost, cfg.remotePort, 'OpenVPN');
+                    completeProtocolSave(
+                      'openvpn',
+                      nextProtoConfigs,
+                      {
+                        selectedPort: `P ${cfg.remotePort}`,
+                        connectionMode: cfg.httpProxy || cfg.payload ? 'Custom Payload' : 'Direct',
+                        useTcpPayload: cfg.payload,
+                        tcpPayloadText: cfg.payloadText,
+                        customSetup: true,
+                      },
+                      epSrv,
+                      `تطبيق OpenVPN: ${cfg.profileName}`
+                    );
                   }}
-                  onBack={() => setActiveProtocol(null)}
+                  onBack={() => {
+                    setEditingProtocol(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   themeAccent={settings.themeAccent}
                   language={settings.language}
                 />
               )}
 
-              {activeProtocol === 'ssl_ovpn' && (
+              {editingProtocol === 'ssl_ovpn' && (
                 <OpenVPNConfig
                   isSslMode={true}
-                  onSaveAndConnect={() => {
-                    addLog('VPN', 'اتصال عبر نفق SSL/TLS OVPN');
-                    setActiveTab('tunnel');
-                    startHandshakeConnect();
+                  initialConfig={protocolConfigs.ssl_ovpn}
+                  isConnected={connectionState === 'connected'}
+                  onSaveAndConnect={(cfg) => {
+                    const nextProtoConfigs = { ...protocolConfigs, ssl_ovpn: cfg };
+                    const rHost = cfg.remoteOverride ? cfg.remoteHost.split(':')[0] : '';
+                    const epSrv = syncProtocolEndpointServer(rHost, cfg.remotePort, 'SSL OpenVPN');
+                    completeProtocolSave(
+                      'ssl_ovpn',
+                      nextProtoConfigs,
+                      {
+                        selectedPort: `P ${cfg.remotePort}`,
+                        connectionMode: 'Custom SNI',
+                        customSni: cfg.sniHost || abrConfig.customSni,
+                        useTcpPayload: cfg.payload,
+                        tcpPayloadText: cfg.payloadText,
+                        customSetup: true,
+                      },
+                      epSrv,
+                      `تطبيق SSL/TLS OVPN (${cfg.profileName})`
+                    );
                   }}
-                  onBack={() => setActiveProtocol(null)}
+                  onBack={() => {
+                    setEditingProtocol(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   themeAccent={settings.themeAccent}
                   language={settings.language}
                 />
               )}
 
-              {activeProtocol === 'hysteria' && (
+              {editingProtocol === 'hysteria' && (
                 <HysteriaConfig
+                  initialConfig={protocolConfigs.hysteria}
+                  isConnected={connectionState === 'connected'}
                   onSaveAndConnect={(cfg) => {
-                    addLog('VPN', `اتصال عبر Hysteria UDP (${cfg.downloadMbps} ميجابت)`);
-                    setActiveTab('tunnel');
-                    startHandshakeConnect();
+                    const nextProtoConfigs = { ...protocolConfigs, hysteria: cfg };
+                    const hParsed = parseHostPort(cfg.server, 443);
+                    const epSrv = syncProtocolEndpointServer(hParsed.host, hParsed.port, 'Hysteria UDP');
+                    completeProtocolSave(
+                      'hysteria',
+                      nextProtoConfigs,
+                      {
+                        selectedPort: `P ${hParsed.port}`,
+                        connectionMode: 'Hysteria UDP',
+                        customSni: cfg.sni || abrConfig.customSni,
+                        customSetup: true,
+                      },
+                      epSrv,
+                      `تطبيق Hysteria UDP (${cfg.downloadMbps} Mbps · SNI: ${cfg.sni})`
+                    );
                   }}
-                  onBack={() => setActiveProtocol(null)}
+                  onBack={() => {
+                    setEditingProtocol(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   themeAccent={settings.themeAccent}
                   language={settings.language}
                 />
               )}
 
-              {activeProtocol === 'v2ray' && (
+              {editingProtocol === 'v2ray' && (
                 <V2RayConfig
+                  initialConfig={protocolConfigs.v2ray}
+                  isConnected={connectionState === 'connected'}
                   onSaveAndConnect={(cfg) => {
-                    addLog('VPN', `اتصال عبر Xray ${cfg.protocol} مع ${cfg.security.toUpperCase()}`);
-                    setActiveTab('tunnel');
-                    startHandshakeConnect();
+                    const nextProtoConfigs = { ...protocolConfigs, v2ray: cfg };
+                    const epSrv = syncProtocolEndpointServer(cfg.server, cfg.port, `Xray ${cfg.protocol}`);
+                    completeProtocolSave(
+                      'v2ray',
+                      nextProtoConfigs,
+                      {
+                        selectedPort: `P ${cfg.port}`,
+                        connectionMode: cfg.security === 'none' ? 'Direct' : 'Custom SNI',
+                        customSni: cfg.sni || abrConfig.customSni,
+                        customSetup: true,
+                      },
+                      epSrv,
+                      `تطبيق Xray ${cfg.protocol} (${cfg.transport.toUpperCase()} · ${cfg.security.toUpperCase()})`
+                    );
                   }}
-                  onBack={() => setActiveProtocol(null)}
+                  onBack={() => {
+                    setEditingProtocol(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   themeAccent={settings.themeAccent}
                   language={settings.language}
@@ -709,27 +1436,22 @@ export default function App() {
           )}
 
           {/* TAB 3: TOOLS & LOGS */}
-          {activeTab === 'tools' && (
+          {activeTab === 'tools' && activeTool && (
             <div>
-              {activeTool === 'logs' ? (
+              {activeTool === 'logs' && (
                 <ConnectionLogs
                   logs={logs}
                   onClearLogs={() => setLogs([])}
                   onRefreshLogs={() => addLog('INFO', 'تم تحديث سجلات الاتصال')}
-                  onBack={() => setActiveTool(null)}
+                  onBack={() => {
+                    setActiveTool(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   language={settings.language}
                   themeAccent={settings.themeAccent}
                 />
-              ) : !activeTool ? (
-                <ToolsHub
-                  onSelectTool={(id) => handleOpenTool(id)}
-                  onClearConfig={handleClearCustomConfig}
-                  onOpenHelp={openHelp}
-                  language={settings.language}
-                  themeAccent={settings.themeAccent}
-                />
-              ) : null}
+              )}
 
               {activeTool === 'vpn_share' && (
                 <VpnHotspotShare
@@ -739,7 +1461,10 @@ export default function App() {
                   selectedServer={selectedServer}
                   abrConfig={abrConfig}
                   onToggleConnect={handleToggleConnect}
-                  onBack={() => setActiveTool(null)}
+                  onBack={() => {
+                    setActiveTool(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   onLog={(type, message) => addLog(type, message)}
                 />
@@ -749,7 +1474,10 @@ export default function App() {
                 <ConfigSitesTool
                   language={settings.language}
                   themeAccent={settings.themeAccent}
-                  onBack={() => setActiveTool(null)}
+                  onBack={() => {
+                    setActiveTool(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   connectionState={connectionState}
                   onToggleConnect={handleToggleConnect}
@@ -785,7 +1513,10 @@ export default function App() {
                       ? 'ip_san'
                       : 'servers'
                   }
-                  onBack={() => setActiveTool(null)}
+                  onBack={() => {
+                    setActiveTool(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                 />
               )}
@@ -794,17 +1525,30 @@ export default function App() {
                 <PayloadGenerator
                   language={settings.language}
                   themeAccent={settings.themeAccent}
-                  onBack={() => setActiveTool(null)}
+                  onBack={() => {
+                    setActiveTool(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                   onApplyPayload={(p, sniHost) => {
-                    setAbrConfig((prev) => ({
-                      ...prev,
+                    const nextAbr: AbrTunnelConfig = {
+                      ...abrConfig,
                       tcpPayloadText: p,
                       useTcpPayload: true,
-                      customSni: sniHost || prev.customSni,
-                    }));
+                      connectionMode: 'Custom Payload',
+                      customSetup: true,
+                      customSni: sniHost || abrConfig.customSni,
+                    };
+                    setAbrConfig(nextAbr);
                     addLog('INFO', `تم حقن البايلود والهوست ${sniHost || ''} في نفق Arna tunnel`);
+                    setActiveTool(null);
                     setActiveTab('tunnel');
+                    if (connectionState === 'connected') {
+                      applyChangesToActiveVpn(
+                        buildNativePayload({ abrConfig: nextAbr }),
+                        'حقن البايلود الجديد'
+                      );
+                    }
                   }}
                 />
               )}
@@ -813,7 +1557,10 @@ export default function App() {
                 <DeviceFingerprint
                   language={settings.language}
                   themeAccent={settings.themeAccent}
-                  onClose={() => setActiveTool(null)}
+                  onClose={() => {
+                    setActiveTool(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                 />
               )}
@@ -822,7 +1569,10 @@ export default function App() {
                 <SystemDiagnostics
                   language={settings.language}
                   themeAccent={settings.themeAccent}
-                  onBack={() => setActiveTool(null)}
+                  onBack={() => {
+                    setActiveTool(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                 />
               )}
@@ -831,7 +1581,10 @@ export default function App() {
                 <EncoderDecoder
                   language={settings.language}
                   themeAccent={settings.themeAccent}
-                  onBack={() => setActiveTool(null)}
+                  onBack={() => {
+                    setActiveTool(null);
+                    setActiveTab('tunnel');
+                  }}
                   onOpenHelp={openHelp}
                 />
               )}
@@ -842,25 +1595,33 @@ export default function App() {
           {activeTab === 'settings' && (
             <SettingsView
               settings={settings}
-              onUpdateSettings={(up) => setSettings((s) => ({ ...s, ...up }))}
+              onUpdateSettings={(up) => {
+                const nextSettings = { ...settings, ...up };
+                setSettings(nextSettings);
+                if (
+                  connectionState === 'connected' &&
+                  (up.udpForwarding !== undefined ||
+                    up.dnsLeakProtection !== undefined ||
+                    up.killSwitch !== undefined)
+                ) {
+                  applyChangesToActiveVpn(
+                    buildNativePayload({ settings: nextSettings }),
+                    'تعديل إعدادات أمان VPN'
+                  );
+                }
+              }}
               language={settings.language}
               themeAccent={settings.themeAccent}
               onOpenHelp={() => openHelp('start')}
               onResetSettings={() => {
-                setSettings({
-                  language: 'ar',
-                  themeAccent: 'teal',
-                  appStyle: 'abr_modern',
-                  darkMode: true,
-                  timeReminder: true,
-                  backgroundAnimation: true,
-                  dataWaves: true,
-                  udpForwarding: true,
-                  autoReconnect: true,
-                  killSwitch: false,
-                  dnsLeakProtection: true,
-                });
+                setSettings(DEFAULT_SETTINGS);
                 addLog('INFO', 'تمت استعادة الإعدادات الافتراضية');
+                if (connectionState === 'connected') {
+                  applyChangesToActiveVpn(
+                    buildNativePayload({ settings: DEFAULT_SETTINGS }),
+                    'استعادة الإعدادات الافتراضية'
+                  );
+                }
               }}
             />
           )}

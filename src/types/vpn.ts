@@ -177,3 +177,40 @@ export interface AppSettings {
   killSwitch: boolean;
   dnsLeakProtection: boolean;
 }
+
+export interface ProtocolConfigsMap {
+  custom_sni: CustomSniConfigData;
+  ssh: SSHConfigData;
+  ssl_ssh: SSHConfigData;
+  dnstt: DNSTTConfigData;
+  openvpn: OpenVPNConfigData;
+  ssl_ovpn: OpenVPNConfigData;
+  hysteria: HysteriaConfigData;
+  v2ray: V2RayConfigData;
+}
+
+export interface NativeVpnPayload {
+  protocol: ProtocolType;
+  connectionMode: AbrTunnelConfig['connectionMode'];
+  serverName: string;
+  serverHost: string;
+  serverPort: number;
+  sniHost: string;
+  preserveSni: boolean;
+  usePayload: boolean;
+  payloadText: string;
+  useProxy: boolean;
+  proxyHost: string;
+  proxyPort: number;
+  dnsResolver: string;
+  udpForwarding: boolean;
+  dnsLeakProtection: boolean;
+  killSwitch: boolean;
+  autoReconnect: boolean;
+  allowInsecure: boolean;
+  alpn?: string;
+  transport?: string;
+  security?: string;
+  nameserver?: string;
+}
+

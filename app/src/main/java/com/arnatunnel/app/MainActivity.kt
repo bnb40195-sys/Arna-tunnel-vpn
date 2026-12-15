@@ -27,17 +27,29 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
 
+    private var pendingProtocol: String = "custom_sni"
     private var pendingServerHost: String = ""
     private var pendingServerPort: Int = 443
     private var pendingSniHost: String = ""
-    private var pendingMode: String = ""
+    private var pendingMode: String = "Custom SNI"
     private var pendingServerName: String = "Arna Server"
+    private var pendingPreserveSni: Boolean = true
+    private var pendingUsePayload: Boolean = false
+    private var pendingPayloadText: String = ""
+    private var pendingUseProxy: Boolean = false
+    private var pendingProxyHost: String = ""
+    private var pendingProxyPort: Int = 8080
+    private var pendingDnsResolver: String = "1.1.1.1"
+    private var pendingUdpForwarding: Boolean = true
+    private var pendingDnsLeakProtection: Boolean = true
+    private var pendingKillSwitch: Boolean = false
+    private var pendingAllowInsecure: Boolean = true
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            launchNativeVpnService()
+            launchNativeVpnService(ArnaVpnService.ACTION_START)
         } else {
             notifyWebVpnState("denied")
         }
@@ -64,6 +76,11 @@ class MainActivity : AppCompatActivity() {
                 put("txBytes", ArnaVpnService.getTotalTxBytes())
                 put("rxBytes", ArnaVpnService.getTotalRxBytes())
                 put("serverName", ArnaVpnService.activeServerName)
+                put("protocol", ArnaVpnService.activeProtocol)
+                put("connectionMode", ArnaVpnService.activeMode)
+                put("sniHost", ArnaVpnService.activeSniHost)
+                put("serverPort", ArnaVpnService.activeServerPort)
+                put("relayType", ArnaVpnService.activeRelayLabel)
             }.toString()
         }
 
@@ -75,22 +92,34 @@ class MainActivity : AppCompatActivity() {
             mode: String,
             serverName: String
         ) {
+            pendingProtocol = "custom_sni"
             pendingServerHost = serverHost
             pendingServerPort = if (serverPort > 0) serverPort else 443
             pendingSniHost = sniHost
-            pendingMode = mode
+            pendingMode = mode.ifBlank { "Custom SNI" }
             pendingServerName = serverName.ifBlank { "Arna Server" }
+            pendingUsePayload = mode.contains("Payload", ignoreCase = true)
+            pendingUseProxy = false
 
             runOnUiThread {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    ContextCompat.checkSelfPermission(
-                        this@MainActivity,
-                        Manifest.permission.POST_NOTIFICATIONS
-                    ) != PackageManager.PERMISSION_GRANTED
-                ) {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else {
-                    prepareAndStartVpn()
+                requestPermissionsAndStartVpn()
+            }
+        }
+
+        @JavascriptInterface
+        fun connectWithConfig(configJson: String) {
+            parsePendingConfigJson(configJson)
+            runOnUiThread {
+                requestPermissionsAndStartVpn()
+            }
+        }
+
+        @JavascriptInterface
+        fun applyConfig(configJson: String) {
+            parsePendingConfigJson(configJson)
+            runOnUiThread {
+                if (ArnaVpnService.isRunning) {
+                    launchNativeVpnService(ArnaVpnService.ACTION_APPLY_CONFIG)
                 }
             }
         }
@@ -109,23 +138,74 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun parsePendingConfigJson(configJson: String) {
+        try {
+            val obj = JSONObject(configJson)
+            pendingProtocol = obj.optString("protocol", "custom_sni").ifBlank { "custom_sni" }
+            pendingMode = obj.optString("connectionMode", "Custom SNI").ifBlank { "Custom SNI" }
+            pendingServerName = obj.optString("serverName", "Arna Server").ifBlank { "Arna Server" }
+            pendingServerHost = obj.optString("serverHost", "")
+            val p = obj.optInt("serverPort", 443)
+            pendingServerPort = if (p in 1..65535) p else 443
+            pendingSniHost = obj.optString("sniHost", "")
+            pendingPreserveSni = obj.optBoolean("preserveSni", true)
+            pendingUsePayload = obj.optBoolean("usePayload", false)
+            pendingPayloadText = obj.optString("payloadText", "")
+            pendingUseProxy = obj.optBoolean("useProxy", false)
+            pendingProxyHost = obj.optString("proxyHost", "")
+            val pp = obj.optInt("proxyPort", 8080)
+            pendingProxyPort = if (pp in 1..65535) pp else 8080
+            pendingDnsResolver = obj.optString("dnsResolver", "1.1.1.1").ifBlank { "1.1.1.1" }
+            pendingUdpForwarding = obj.optBoolean("udpForwarding", true)
+            pendingDnsLeakProtection = obj.optBoolean("dnsLeakProtection", true)
+            pendingKillSwitch = obj.optBoolean("killSwitch", false)
+            pendingAllowInsecure = obj.optBoolean("allowInsecure", true)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun requestPermissionsAndStartVpn() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                this@MainActivity,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            prepareAndStartVpn()
+        }
+    }
+
     private fun prepareAndStartVpn() {
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
-            launchNativeVpnService()
+            launchNativeVpnService(ArnaVpnService.ACTION_START)
         }
     }
 
-    private fun launchNativeVpnService() {
+    private fun launchNativeVpnService(serviceAction: String) {
         val startIntent = Intent(this, ArnaVpnService::class.java).apply {
-            action = ArnaVpnService.ACTION_START
+            action = serviceAction
+            putExtra(ArnaVpnService.EXTRA_PROTOCOL, pendingProtocol)
             putExtra(ArnaVpnService.EXTRA_SERVER_HOST, pendingServerHost)
             putExtra(ArnaVpnService.EXTRA_SERVER_PORT, pendingServerPort)
             putExtra(ArnaVpnService.EXTRA_SNI_HOST, pendingSniHost)
             putExtra(ArnaVpnService.EXTRA_MODE, pendingMode)
             putExtra(ArnaVpnService.EXTRA_SERVER_NAME, pendingServerName)
+            putExtra(ArnaVpnService.EXTRA_PRESERVE_SNI, pendingPreserveSni)
+            putExtra(ArnaVpnService.EXTRA_USE_PAYLOAD, pendingUsePayload)
+            putExtra(ArnaVpnService.EXTRA_PAYLOAD, pendingPayloadText)
+            putExtra(ArnaVpnService.EXTRA_USE_PROXY, pendingUseProxy)
+            putExtra(ArnaVpnService.EXTRA_PROXY_HOST, pendingProxyHost)
+            putExtra(ArnaVpnService.EXTRA_PROXY_PORT, pendingProxyPort)
+            putExtra(ArnaVpnService.EXTRA_DNS_SERVER, pendingDnsResolver)
+            putExtra(ArnaVpnService.EXTRA_UDP_FORWARDING, pendingUdpForwarding)
+            putExtra(ArnaVpnService.EXTRA_DNS_LEAK_PROTECTION, pendingDnsLeakProtection)
+            putExtra(ArnaVpnService.EXTRA_KILL_SWITCH, pendingKillSwitch)
+            putExtra(ArnaVpnService.EXTRA_ALLOW_INSECURE, pendingAllowInsecure)
         }
         ContextCompat.startForegroundService(this, startIntent)
     }

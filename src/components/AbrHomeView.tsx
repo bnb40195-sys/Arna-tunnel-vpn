@@ -15,7 +15,10 @@ import {
   Share2,
   Plus,
   Trash2,
-  Activity
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  FileText
 } from 'lucide-react';
 import {
   ConnectionState,
@@ -26,7 +29,16 @@ import {
   ExportableConfigFile
 } from '../types/vpn';
 import { READY_MADE_CONFIGS } from '../utils/readyConfigs';
+import { formatBytes, formatSpeed } from '../utils/mockData';
 import { THEMES } from '../utils/theme';
+
+export interface LiveTunnelStats {
+  rxBytes: number;
+  txBytes: number;
+  downSpeedBps: number;
+  upSpeedBps: number;
+  relayType?: string;
+}
 
 interface AbrHomeViewProps {
   connectionState: ConnectionState;
@@ -38,10 +50,13 @@ interface AbrHomeViewProps {
   onUpdateAbrConfig: (updates: Partial<AbrTunnelConfig>) => void;
   onApplyConfig: (config: ExportableConfigFile) => void;
   activeConfigName?: string | null;
+  onOpenLogs?: () => void;
   onOpenVpnShare?: () => void;
   onAddServer?: (server: Omit<VpnServer, 'id'>) => void;
   onDeleteServer?: (serverId: string) => void;
   onOpenServerAnalyzer?: () => void;
+  liveStats: LiveTunnelStats;
+  effectiveEndpoint?: string;
   language: LanguageCode;
   themeAccent: ThemeAccent;
 }
@@ -59,8 +74,8 @@ const CONNECTION_MODES: {
     id: 'Direct',
     titleAr: 'اتصال مباشر (Direct Connection)',
     titleEn: 'Direct Connection',
-    subAr: 'إنترنت مباشر',
-    subEn: 'Internet',
+    subAr: 'نفق مباشر سريع بدون بروكسي',
+    subEn: 'Direct protected internet',
   },
   {
     id: 'Custom SNI',
@@ -73,8 +88,22 @@ const CONNECTION_MODES: {
     id: 'Custom Payload',
     titleAr: 'بايلود مخصص (Custom Payload)',
     titleEn: 'Custom Payload',
-    subAr: 'حقن ترويسة HTTP المخصصة',
-    subEn: 'HTTP Header Inject',
+    subAr: 'حقن ترويسة HTTP المخصصة وبروكسي',
+    subEn: 'HTTP Header Inject & Proxy',
+  },
+  {
+    id: 'SlowDNS',
+    titleAr: 'نفق SlowDNS / DNSTT',
+    titleEn: 'SlowDNS / DNSTT',
+    subAr: 'تمرير البيانات عبر محلل DNS المشفر',
+    subEn: 'Tunnel over encrypted DNS resolver',
+  },
+  {
+    id: 'Hysteria UDP',
+    titleAr: 'نفق Hysteria UDP السريع',
+    titleEn: 'Hysteria UDP',
+    subAr: 'ضخ حزم UDP / QUIC فائق السرعة',
+    subEn: 'High-speed UDP / QUIC tunnel',
   },
 ];
 
@@ -105,10 +134,13 @@ export const AbrHomeView: React.FC<AbrHomeViewProps> = ({
   onUpdateAbrConfig,
   onApplyConfig,
   activeConfigName,
+  onOpenLogs,
   onOpenVpnShare,
   onAddServer,
   onDeleteServer,
   onOpenServerAnalyzer,
+  liveStats,
+  effectiveEndpoint,
   language,
   themeAccent,
 }) => {
@@ -128,14 +160,14 @@ export const AbrHomeView: React.FC<AbrHomeViewProps> = ({
     connecting: isAr ? 'جاري الاتصال...' : isFr ? 'CONNEXION...' : isEs ? 'CONECTANDO...' : 'CONNECTING...',
     connected: isAr ? 'متصل ومحمي' : isFr ? 'CONNECTÉ' : isEs ? 'CONECTADO' : 'CONNECTED',
     connect: isAr ? 'اضغط للاتصال' : isFr ? 'CONNECTER' : isEs ? 'CONECTAR' : 'TAP TO CONNECT',
-    orbSubConnected: isAr ? 'تشفير AES-256 نشط' : isFr ? 'Chiffrement AES-256 actif' : isEs ? 'Cifrado AES-256 activo' : 'AES-256 Encrypted',
+    orbSubConnected: isAr ? 'نفق VPN مشفر ونشط' : isFr ? 'Tunnel VPN actif' : isEs ? 'Túnel VPN activo' : 'VPN Tunnel Active',
     orbSubReady: isAr ? 'نفق Arna جاهز' : isFr ? 'Tunnel Arna prêt' : isEs ? 'Túnel Arna listo' : 'Arna Tunnel Ready',
     descConnected: isAr ? 'حركة المرور مشفرة وتمر عبر نفق Arna tunnel بأعلى سرعة واستقرار' : isFr ? 'Le trafic est chiffré et protégé contre DPI' : isEs ? 'El tráfico está cifrado y protegido contra DPI' : 'Traffic is encrypted and masked against DPI',
-    descReady: isAr ? 'اختر الخادم والشبكة ثم اضغط على زر الطاقة للاتصال المباشر' : isFr ? 'Choisissez un serveur et appuyez pour connecter' : isEs ? 'Elige un servidor y pulsa para conectar' : 'Select a server gateway and tap to connect',
+    descReady: isAr ? 'اختر السيرفر ووضع الاتصال ثم اضغط للاتصال المباشر' : isFr ? 'Choisissez un serveur et appuyez pour connecter' : isEs ? 'Elige un servidor y pulsa para conectar' : 'Select a server & mode then tap to connect',
     download: isAr ? 'التحميل' : isFr ? 'Téléchargement' : isEs ? 'Descarga' : 'Download',
     upload: isAr ? 'الرفع' : isFr ? 'Envoi' : isEs ? 'Subida' : 'Upload',
-    speedDown: isConnected ? (isAr ? '18.4 م.ب/ث' : '18.4 MB/s') : (isAr ? '0.0 ب/ث' : '0.0 B/s'),
-    speedUp: isConnected ? (isAr ? '6.2 م.ب/ث' : '6.2 MB/s') : (isAr ? '0.0 ب/ث' : '0.0 B/s'),
+    speedDown: isConnected ? formatSpeed(liveStats.downSpeedBps, language) : formatSpeed(0, language),
+    speedUp: isConnected ? formatSpeed(liveStats.upSpeedBps, language) : formatSpeed(0, language),
     pingUnit: isAr ? 'مللي ثانية' : 'ms',
     serverLoad: isAr ? 'الضغط' : isFr ? 'Charge' : isEs ? 'Carga' : 'Load',
     selectServerTitle: isAr ? 'اختيار خادم النفق' : isFr ? 'Sélectionner un nœud' : isEs ? 'Seleccionar servidor' : 'Select Server Node',
@@ -370,7 +402,7 @@ export const AbrHomeView: React.FC<AbrHomeViewProps> = ({
       </div>
 
       {/* 2. THE MASTER POWER ORB */}
-      <div className="relative py-5 flex flex-col items-center justify-center">
+      <div className="relative py-4 flex flex-col items-center justify-center">
         {/* Soft atmospheric theme glow */}
         <div
           className={`absolute w-64 h-64 rounded-full blur-3xl pointer-events-none transition-all duration-700 ${
@@ -379,10 +411,10 @@ export const AbrHomeView: React.FC<AbrHomeViewProps> = ({
         />
 
         {isConnected && (
-          <div className={`absolute w-56 h-56 rounded-full border ${theme.borderActiveClass} opacity-40 animate-ping pointer-events-none duration-1000`} />
+          <div className={`absolute w-52 h-52 rounded-full border ${theme.borderActiveClass} opacity-40 animate-ping pointer-events-none duration-1000`} />
         )}
         {isConnecting && (
-          <div className={`absolute w-56 h-56 rounded-full border ${theme.borderActiveClass} opacity-60 animate-spin pointer-events-none`} />
+          <div className={`absolute w-52 h-52 rounded-full border ${theme.borderActiveClass} opacity-60 animate-spin pointer-events-none`} />
         )}
 
         <button
@@ -429,26 +461,82 @@ export const AbrHomeView: React.FC<AbrHomeViewProps> = ({
         </button>
 
         {isConnected && (
-          <div className={`mt-3 flex items-center gap-1.5 font-mono text-xs font-bold ${theme.textClass} ${theme.bgDeepClass} border ${theme.borderClass} px-3 py-1 rounded-full shadow-sm`}>
+          <div className={`mt-3 flex items-center gap-2 font-mono text-xs font-bold ${theme.textClass} ${theme.bgDeepClass} border ${theme.borderClass} px-3.5 py-1 rounded-xl shadow-sm`}>
             <Clock className={`w-3.5 h-3.5 ${theme.textClass}`} />
             <span>{formatTimer(sessionSeconds)}</span>
+            {effectiveEndpoint && (
+              <span className="text-[10px] text-slate-300 border-s border-slate-700 ps-2 truncate max-w-[160px]" dir="ltr">
+                {effectiveEndpoint}
+              </span>
+            )}
           </div>
         )}
 
         <p className="mt-2.5 text-xs text-slate-300 text-center max-w-xs leading-relaxed">
           {isConnected ? txt.descConnected : txt.descReady}
         </p>
+      </div>
 
-        {onOpenVpnShare && (
-          <button
-            type="button"
-            onClick={onOpenVpnShare}
-            className={`mt-3 px-4 py-2 rounded-2xl bg-slate-900/90 border ${theme.borderClass} hover:bg-slate-800/80 text-xs font-bold text-slate-100 flex items-center gap-2 transition-all active:scale-95 shadow-md`}
-          >
-            <Share2 className={`w-3.5 h-3.5 ${theme.textClass}`} />
-            <span>{isAr ? 'مشاركة VPN' : 'Share VPN'}</span>
-          </button>
-        )}
+      {/* 3. LIVE TELEMETRY & QUICK CONTROLS (LIKE REAL VPN APPS) */}
+      <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-3 shadow-lg">
+        <div className="grid grid-cols-2 gap-2.5">
+          <div className="p-2.5 rounded-xl bg-[#070b14] border border-slate-800/90 flex items-center justify-between">
+            <div>
+              <div className="text-[10px] text-slate-400 font-mono flex items-center gap-1">
+                <ArrowDown className={`w-3 h-3 ${theme.textClass}`} />
+                <span>{txt.download}</span>
+              </div>
+              <div className="text-xs font-bold font-mono text-white mt-0.5">{txt.speedDown}</div>
+              <div className="text-[10px] text-slate-500 font-mono">
+                {formatBytes(liveStats.rxBytes, 1, language)}
+              </div>
+            </div>
+          </div>
+
+          <div className="p-2.5 rounded-xl bg-[#070b14] border border-slate-800/90 flex items-center justify-between">
+            <div>
+              <div className="text-[10px] text-slate-400 font-mono flex items-center gap-1">
+                <ArrowUp className={`w-3 h-3 ${theme.textClass}`} />
+                <span>{txt.upload}</span>
+              </div>
+              <div className="text-xs font-bold font-mono text-white mt-0.5">{txt.speedUp}</div>
+              <div className="text-[10px] text-slate-500 font-mono">
+                {formatBytes(liveStats.txBytes, 1, language)}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+          <div className="text-slate-400 truncate">
+            {isAr ? 'الوضع:' : 'Mode:'}{' '}
+            <span className="text-slate-200 font-bold">
+              {abrConfig.connectionMode}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenLogs && (
+              <button
+                type="button"
+                onClick={onOpenLogs}
+                className="px-2.5 py-1.5 rounded-xl bg-[#070b14] border border-slate-800 hover:border-slate-700 text-slate-200 flex items-center gap-1 transition-all active:scale-95"
+              >
+                <FileText className={`w-3.5 h-3.5 ${theme.textClass}`} />
+                <span>{isAr ? 'السجل' : 'Logs'}</span>
+              </button>
+            )}
+            {onOpenVpnShare && (
+              <button
+                type="button"
+                onClick={onOpenVpnShare}
+                className={`px-2.5 py-1.5 rounded-xl bg-[#070b14] border ${theme.borderClass} text-slate-100 flex items-center gap-1 transition-all active:scale-95`}
+              >
+                <Share2 className={`w-3.5 h-3.5 ${theme.textClass}`} />
+                <span>{isAr ? 'مشاركة' : 'Share'}</span>
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* 5. PORT SELECTION MODAL */}

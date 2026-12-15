@@ -5,6 +5,8 @@ import { translations } from '../../utils/translations';
 
 interface SSHConfigProps {
   isSslMode: boolean;
+  initialConfig?: Partial<SSHConfigData>;
+  isConnected?: boolean;
   onSaveAndConnect: (config: SSHConfigData) => void;
   onOpenHelp?: (topic?: string) => void;
   onBack?: () => void;
@@ -14,6 +16,8 @@ interface SSHConfigProps {
 
 export const SSHConfig: React.FC<SSHConfigProps> = ({
   isSslMode,
+  initialConfig,
+  isConnected = false,
   onSaveAndConnect,
   onOpenHelp,
   onBack,
@@ -22,27 +26,37 @@ export const SSHConfig: React.FC<SSHConfigProps> = ({
   const t = translations[language];
   const isAr = language === 'ar';
 
-  const [serverString, setServerString] = useState('ssh.arnatunnel.net:22@arna_user:arna_pass123');
-  const [httpProxy, setHttpProxy] = useState(false);
-  const [proxyHost, setProxyHost] = useState('104.16.123.96:8080');
-  const [customPayload, setCustomPayload] = useState(false);
-  const [payloadText, setPayloadText] = useState('GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]');
-  const [sniEnabled, setSniEnabled] = useState(isSslMode);
-  const [sniHost, setSniHost] = useState('www.snapchat.com');
+  const [serverString, setServerString] = useState(
+    initialConfig?.server || 'ssh.arnatunnel.net:22@arna_user:arna_pass123'
+  );
+  const [httpProxy, setHttpProxy] = useState(initialConfig?.httpProxy ?? false);
+  const [proxyHost, setProxyHost] = useState(initialConfig?.proxyHost || '104.16.123.96:8080');
+  const [customPayload, setCustomPayload] = useState(initialConfig?.customPayload ?? false);
+  const [payloadText, setPayloadText] = useState(
+    initialConfig?.payloadText ||
+      'GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]'
+  );
+  const [sniEnabled, setSniEnabled] = useState(initialConfig?.sniEnabled ?? isSslMode);
+  const [sniHost, setSniHost] = useState(initialConfig?.sniHost || 'www.snapchat.com');
 
   const handleConnect = () => {
+    const hostPortPart = serverString.split('@')[0]?.trim() || '';
+    const parsedPort = parseInt(hostPortPart.split(':')[1] || '', 10) || (isSslMode ? 443 : 22);
+    const parsedProxyPort = parseInt(proxyHost.split(':')[1] || '', 10) || 8080;
+    const creds = serverString.split('@')[1] || '';
+
     onSaveAndConnect({
-      server: serverString,
-      username: serverString.split('@')[1]?.split(':')[0] || 'arna_user',
-      password: serverString.split('@')[1]?.split(':')[1] || 'arna_pass',
-      port: 22,
+      server: serverString.trim(),
+      username: creds.split(':')[0] || initialConfig?.username || 'arna_user',
+      password: creds.split(':')[1] || initialConfig?.password || 'arna_pass',
+      port: parsedPort,
       httpProxy,
-      proxyHost,
-      proxyPort: 8080,
+      proxyHost: proxyHost.trim(),
+      proxyPort: parsedProxyPort,
       customPayload,
       payloadText,
       sniEnabled: isSslMode ? sniEnabled : false,
-      sniHost,
+      sniHost: sniHost.trim(),
     });
   };
 
@@ -191,7 +205,13 @@ export const SSHConfig: React.FC<SSHConfigProps> = ({
         onClick={handleConnect}
         className="w-full py-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs uppercase tracking-widest transition-all shadow-lg shadow-emerald-950"
       >
-        {t.connect}
+        {isConnected
+          ? isAr
+            ? 'تطبيق التعديل على نفق VPN النشط'
+            : 'Apply to Active VPN'
+          : isAr
+          ? 'تطبيق والاتصال عبر SSH'
+          : t.connect}
       </button>
     </div>
   );

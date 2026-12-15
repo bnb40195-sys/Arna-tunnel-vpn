@@ -4,6 +4,8 @@ import { HysteriaConfigData, ThemeAccent, LanguageCode } from '../../types/vpn';
 import { translations } from '../../utils/translations';
 
 interface HysteriaConfigProps {
+  initialConfig?: Partial<HysteriaConfigData>;
+  isConnected?: boolean;
   onSaveAndConnect: (config: HysteriaConfigData) => void;
   onOpenHelp?: (topic?: string) => void;
   onBack?: () => void;
@@ -12,6 +14,8 @@ interface HysteriaConfigProps {
 }
 
 export const HysteriaConfig: React.FC<HysteriaConfigProps> = ({
+  initialConfig,
+  isConnected = false,
   onSaveAndConnect,
   onOpenHelp,
   onBack,
@@ -20,26 +24,28 @@ export const HysteriaConfig: React.FC<HysteriaConfigProps> = ({
   const t = translations[language];
   const isAr = language === 'ar';
 
-  const [server, setServer] = useState('hysteria.arnatunnel.net:443');
-  const [authPassword, setAuthPassword] = useState('arna_secret_pass_2026');
-  const [sni, setSni] = useState('www.snapchat.com');
-  const [allowInsecure, setAllowInsecure] = useState(true);
-  const [certificatePin, setCertificatePin] = useState(false);
-  const [pinHash, setPinHash] = useState('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
-  const [obfuscation, setObfuscation] = useState(false);
-  const [obfuscationKey] = useState('salamander_key');
-  const [bandwidthLimit, setBandwidthLimit] = useState(true);
-  const [uploadMbps, setUploadMbps] = useState(50);
-  const [downloadMbps, setDownloadMbps] = useState(100);
-  const [portHopping, setPortHopping] = useState(false);
-  const [portsRange] = useState('20000-50000');
-  const [quicTuning, setQuicTuning] = useState(false);
+  const [server, setServer] = useState(initialConfig?.server || 'hysteria.arnatunnel.net:443');
+  const [authPassword, setAuthPassword] = useState(initialConfig?.authPassword || 'arna_secret_pass_2026');
+  const [sni, setSni] = useState(initialConfig?.sni || 'www.snapchat.com');
+  const [allowInsecure, setAllowInsecure] = useState(initialConfig?.allowInsecure ?? true);
+  const [certificatePin, setCertificatePin] = useState(initialConfig?.certificatePin ?? false);
+  const [pinHash, setPinHash] = useState(
+    initialConfig?.pinHash || 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+  );
+  const [obfuscation, setObfuscation] = useState(initialConfig?.obfuscation ?? false);
+  const [obfuscationKey] = useState(initialConfig?.obfuscationKey || 'salamander_key');
+  const [bandwidthLimit, setBandwidthLimit] = useState(initialConfig?.bandwidthLimit ?? true);
+  const [uploadMbps, setUploadMbps] = useState(initialConfig?.uploadMbps ?? 50);
+  const [downloadMbps, setDownloadMbps] = useState(initialConfig?.downloadMbps ?? 100);
+  const [portHopping, setPortHopping] = useState(initialConfig?.portHopping ?? false);
+  const [portsRange] = useState(initialConfig?.portsRange || '20000-50000');
+  const [quicTuning, setQuicTuning] = useState(initialConfig?.quicTuning ?? false);
 
   const handleConnect = () => {
     onSaveAndConnect({
-      server,
+      server: server.trim(),
       authPassword,
-      sni,
+      sni: sni.trim(),
       allowInsecure,
       certificatePin,
       pinHash,
@@ -281,7 +287,13 @@ export const HysteriaConfig: React.FC<HysteriaConfigProps> = ({
         onClick={handleConnect}
         className="w-full py-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs uppercase tracking-widest transition-all shadow-lg shadow-emerald-950"
       >
-        {t.connect}
+        {isConnected
+          ? isAr
+            ? 'تطبيق Hysteria UDP على الـ VPN النشط'
+            : 'Apply Hysteria to Active VPN'
+          : isAr
+          ? 'تطبيق والاتصال عبر Hysteria UDP'
+          : t.connect}
       </button>
     </div>
   );

@@ -5,6 +5,8 @@ import { translations } from '../../utils/translations';
 
 interface OpenVPNConfigProps {
   isSslMode: boolean;
+  initialConfig?: Partial<OpenVPNConfigData>;
+  isConnected?: boolean;
   onSaveAndConnect: (config: OpenVPNConfigData) => void;
   onOpenHelp?: (topic?: string) => void;
   onBack?: () => void;
@@ -14,6 +16,8 @@ interface OpenVPNConfigProps {
 
 export const OpenVPNConfig: React.FC<OpenVPNConfigProps> = ({
   isSslMode,
+  initialConfig,
+  isConnected = false,
   onSaveAndConnect,
   onOpenHelp,
   onBack,
@@ -22,36 +26,46 @@ export const OpenVPNConfig: React.FC<OpenVPNConfigProps> = ({
   const t = translations[language];
   const isAr = language === 'ar';
 
-  const [profileName, setProfileName] = useState('arna_vpn_fast.ovpn');
-  const [remoteOverride, setRemoteOverride] = useState(false);
-  const [remoteHost, setRemoteHost] = useState('149.202.88.19:1194');
-  const [authCredentials, setAuthCredentials] = useState(true);
-  const [username, setUsername] = useState('arna_client');
-  const [password, setPassword] = useState('secure_tunnel_pass');
-  const [sni, setSni] = useState(isSslMode);
-  const [sniHost, setSniHost] = useState('www.snapchat.com');
-  const [httpProxy, setHttpProxy] = useState(false);
-  const [proxyHost, setProxyHost] = useState('104.21.55.2:8080');
-  const [payload, setPayload] = useState(false);
-  const [payloadText, setPayloadText] = useState('CONNECT [host_port] [protocol][crlf]Host: [host][crlf][crlf]');
+  const [profileName, setProfileName] = useState(initialConfig?.profileName || 'arna_vpn_fast.ovpn');
+  const [ovpnContent, setOvpnContent] = useState(
+    initialConfig?.ovpnContent ||
+      '# Arna OpenVPN Profile Data\nclient\ndev tun\nproto tcp\nremote 149.202.88.19 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nauth-user-pass\n'
+  );
+  const [remoteOverride, setRemoteOverride] = useState(initialConfig?.remoteOverride ?? false);
+  const [remoteHost, setRemoteHost] = useState(initialConfig?.remoteHost || '149.202.88.19:1194');
+  const [authCredentials, setAuthCredentials] = useState(initialConfig?.authCredentials ?? true);
+  const [username, setUsername] = useState(initialConfig?.username || 'arna_client');
+  const [password, setPassword] = useState(initialConfig?.password || 'secure_tunnel_pass');
+  const [sni, setSni] = useState(initialConfig?.sniEnabled ?? isSslMode);
+  const [sniHost, setSniHost] = useState(initialConfig?.sniHost || 'www.snapchat.com');
+  const [httpProxy, setHttpProxy] = useState(initialConfig?.httpProxy ?? false);
+  const [proxyHost, setProxyHost] = useState(initialConfig?.proxyHost || '104.21.55.2:8080');
+  const [payload, setPayload] = useState(initialConfig?.payload ?? false);
+  const [payloadText, setPayloadText] = useState(
+    initialConfig?.payloadText || 'CONNECT [host_port] [protocol][crlf]Host: [host][crlf][crlf]'
+  );
 
   const handleConnect = () => {
+    const parsedRemotePort =
+      parseInt(remoteHost.split(':')[1] || '', 10) || (isSslMode ? 443 : 1194);
+    const parsedProxyPort = parseInt(proxyHost.split(':')[1] || '', 10) || 8080;
+
     onSaveAndConnect({
       profileName,
-      ovpnContent: '# Arna OpenVPN Profile Data\nclient\ndev tun\nproto tcp\nremote 149.202.88.19 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nauth-user-pass\n',
+      ovpnContent,
       remoteOverride,
-      remoteHost,
-      remotePort: 1194,
+      remoteHost: remoteHost.trim(),
+      remotePort: parsedRemotePort,
       authCredentials,
       username,
       password,
       httpProxy,
-      proxyHost,
-      proxyPort: 8080,
+      proxyHost: proxyHost.trim(),
+      proxyPort: parsedProxyPort,
       payload,
       payloadText,
       sniEnabled: isSslMode ? sni : false,
-      sniHost,
+      sniHost: sniHost.trim(),
     });
   };
 
@@ -114,10 +128,23 @@ export const OpenVPNConfig: React.FC<OpenVPNConfigProps> = ({
               onClick={() => {
                 const input = document.createElement('input');
                 input.type = 'file';
-                input.accept = '.ovpn,.conf';
+                input.accept = '.ovpn,.conf,.txt';
                 input.onchange = (e) => {
                   const file = (e.target as HTMLInputElement).files?.[0];
-                  if (file) setProfileName(file.name);
+                  if (file) {
+                    setProfileName(file.name);
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      if (typeof reader.result === 'string') {
+                        setOvpnContent(reader.result);
+                        const remoteMatch = reader.result.match(/^remote\s+([^\s]+)\s+(\d+)/m);
+                        if (remoteMatch) {
+                          setRemoteHost(`${remoteMatch[1]}:${remoteMatch[2]}`);
+                        }
+                      }
+                    };
+                    reader.readAsText(file);
+                  }
                 };
                 input.click();
               }}
@@ -289,7 +316,13 @@ export const OpenVPNConfig: React.FC<OpenVPNConfigProps> = ({
         onClick={handleConnect}
         className="w-full py-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs uppercase tracking-widest transition-all shadow-lg shadow-emerald-950"
       >
-        {t.connect}
+        {isConnected
+          ? isAr
+            ? 'تطبيق ملف OpenVPN على الـ VPN النشط'
+            : 'Apply OpenVPN to Active VPN'
+          : isAr
+          ? 'تطبيق والاتصال عبر OpenVPN'
+          : t.connect}
       </button>
     </div>
   );

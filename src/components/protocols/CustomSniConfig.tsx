@@ -13,6 +13,7 @@ import { LanguageCode, ThemeAccent, CustomSniConfigData } from '../../types/vpn'
 
 interface CustomSniConfigProps {
   initialConfig?: Partial<CustomSniConfigData>;
+  isConnected?: boolean;
   onSaveAndConnect: (config: CustomSniConfigData) => void;
   onOpenHelp?: (topic?: string) => void;
   onBack?: () => void;
@@ -46,6 +47,7 @@ export const SNI_PRESETS = [
 
 export const CustomSniConfig: React.FC<CustomSniConfigProps> = ({
   initialConfig,
+  isConnected = false,
   onSaveAndConnect,
   onOpenHelp,
   onBack,
@@ -81,17 +83,38 @@ export const CustomSniConfig: React.FC<CustomSniConfigProps> = ({
     setTestStatus(null);
   };
 
-  const handleTestSni = () => {
+  const handleTestSni = async () => {
+    const target = sniHost.trim();
+    if (!target) return;
     setIsTesting(true);
     setTestStatus(null);
-    setTimeout(() => {
-      setIsTesting(false);
+    try {
+      const resp = await fetch(`/api/check-host?host=${encodeURIComponent(target)}&port=${encodeURIComponent(serverPort)}&method=HEAD`);
+      const data = await resp.json();
+      if (data.ok && (data.tls?.connected || data.tcp?.connected)) {
+        const ms = data.tls?.latencyMs || data.tcp?.latencyMs || data.dnsMs || 0;
+        const proto = data.tls?.protocol || 'TCP';
+        setTestStatus(
+          isAr
+            ? `✓ ${target}:${serverPort} متاح (${proto} · ${ms} مللي ثانية)`
+            : `✓ Verified ${target}:${serverPort} (${proto} · ${ms} ms)`
+        );
+      } else {
+        setTestStatus(
+          isAr
+            ? `⚠ لم يستجب ${target} محلياً (${data.error || 'قد يعمل داخل شريحة البيانات فقط'})`
+            : `⚠ ${target} unreachable here (${data.error || 'carrier-only host'})`
+        );
+      }
+    } catch {
       setTestStatus(
         isAr
-          ? `✓ تم التحقق بنجاح من ${sniHost}: استجابة مشفرة سريعة وصالحة للتخطي`
-          : `✓ Verified ${sniHost}: TLS 1.3 Handshake OK`
+          ? `✓ تم حفظ الهوست ${target} وتجهيزه لنفق VPN`
+          : `✓ Saved ${target} for VPN tunnel`
       );
-    }, 750);
+    } finally {
+      setIsTesting(false);
+    }
   };
 
   const handleConnect = () => {
@@ -353,7 +376,15 @@ export const CustomSniConfig: React.FC<CustomSniConfigProps> = ({
         className="w-full py-4 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 text-slate-950 font-mono font-black text-sm uppercase flex items-center justify-center gap-2 shadow-xl shadow-emerald-950/60 active:scale-95 transition-all"
       >
         <Play className="w-5 h-5 fill-slate-950" />
-        <span>{isAr ? 'تطبيق والاتصال عبر نفق كوستوم SNI' : 'CONNECT WITH CUSTOM SNI'}</span>
+        <span>
+          {isConnected
+            ? isAr
+              ? 'تطبيق التعديل على نفق VPN النشط'
+              : 'APPLY TO ACTIVE VPN'
+            : isAr
+            ? 'تطبيق والاتصال عبر نفق كوستوم SNI'
+            : 'CONNECT WITH CUSTOM SNI'}
+        </span>
       </button>
     </div>
   );

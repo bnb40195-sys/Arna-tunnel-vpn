@@ -4,6 +4,8 @@ import { translations } from '../../utils/translations';
 import { ChevronDown, ArrowLeft, HelpCircle, Radio } from 'lucide-react';
 
 interface DNSTTConfigProps {
+  initialConfig?: Partial<DNSTTConfigData>;
+  isConnected?: boolean;
   onSaveAndConnect: (config: DNSTTConfigData) => void;
   onOpenHelp?: (topic?: string) => void;
   onBack?: () => void;
@@ -12,6 +14,8 @@ interface DNSTTConfigProps {
 }
 
 export const DNSTTConfig: React.FC<DNSTTConfigProps> = ({
+  initialConfig,
+  isConnected = false,
   onSaveAndConnect,
   onOpenHelp,
   onBack,
@@ -20,21 +24,31 @@ export const DNSTTConfig: React.FC<DNSTTConfigProps> = ({
   const t = translations[language];
   const isAr = language === 'ar';
 
-  const [serverString, setServerString] = useState('dnstt.arnatunnel.net:22@arna_dns:secret99');
-  const [dnsResolver, setDnsResolver] = useState('Cloudflare DNS (UDP) - 1.1.1.1');
-  const [nameserver, setNameserver] = useState('dns.arnatunnel.net');
-  const [publicKey, setPublicKey] = useState('c64d28e4695b2d718915ae52723c34f20bf803b30');
+  const [serverString, setServerString] = useState(
+    initialConfig?.server || 'dnstt.arnatunnel.net:22@arna_dns:secret99'
+  );
+  const [dnsResolver, setDnsResolver] = useState(
+    initialConfig?.dnsResolver || 'Cloudflare DNS (UDP) - 1.1.1.1'
+  );
+  const [nameserver, setNameserver] = useState(initialConfig?.nameserver || 'dns.arnatunnel.net');
+  const [publicKey, setPublicKey] = useState(
+    initialConfig?.publicKey || 'c64d28e4695b2d718915ae52723c34f20bf803b30'
+  );
 
   const handleConnect = () => {
+    const hostPortPart = serverString.split('@')[0]?.trim() || '';
+    const parsedPort = parseInt(hostPortPart.split(':')[1] || '', 10) || 53;
+    const creds = serverString.split('@')[1] || '';
+
     onSaveAndConnect({
-      server: serverString,
-      port: 22,
-      username: serverString.split('@')[1]?.split(':')[0] || 'arna_dns',
-      password: serverString.split('@')[1]?.split(':')[1] || 'secret99',
+      server: serverString.trim(),
+      port: parsedPort,
+      username: creds.split(':')[0] || initialConfig?.username || 'arna_dns',
+      password: creds.split(':')[1] || initialConfig?.password || 'secret99',
       dnsResolver,
       dnsResolverCustom: '',
-      nameserver,
-      publicKey,
+      nameserver: nameserver.trim(),
+      publicKey: publicKey.trim(),
     });
   };
 
@@ -144,7 +158,13 @@ export const DNSTTConfig: React.FC<DNSTTConfigProps> = ({
         onClick={handleConnect}
         className="w-full py-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs uppercase tracking-widest transition-all shadow-lg shadow-emerald-950"
       >
-        {t.connect}
+        {isConnected
+          ? isAr
+            ? 'تطبيق إعدادات DNSTT على الـ VPN'
+            : 'Apply DNSTT to Active VPN'
+          : isAr
+          ? 'تطبيق والاتصال عبر DNSTT'
+          : t.connect}
       </button>
     </div>
   );

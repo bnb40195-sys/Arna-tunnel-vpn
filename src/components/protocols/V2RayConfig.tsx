@@ -4,6 +4,8 @@ import { V2RayConfigData, ThemeAccent, LanguageCode } from '../../types/vpn';
 import { translations } from '../../utils/translations';
 
 interface V2RayConfigProps {
+  initialConfig?: Partial<V2RayConfigData>;
+  isConnected?: boolean;
   onSaveAndConnect: (config: V2RayConfigData) => void;
   onOpenHelp?: (topic?: string) => void;
   onBack?: () => void;
@@ -12,6 +14,8 @@ interface V2RayConfigProps {
 }
 
 export const V2RayConfig: React.FC<V2RayConfigProps> = ({
+  initialConfig,
+  isConnected = false,
   onSaveAndConnect,
   onOpenHelp,
   onBack,
@@ -20,21 +24,29 @@ export const V2RayConfig: React.FC<V2RayConfigProps> = ({
   const t = translations[language];
   const isAr = language === 'ar';
 
-  const [mode, setMode] = useState<'visual' | 'editor'>('visual');
-  const [protocol, setProtocol] = useState<'VLESS' | 'VMess' | 'Trojan' | 'Shadowsocks'>('VLESS');
-  const [server, setServer] = useState('xray.arnatunnel.net');
-  const [port, setPort] = useState(443);
-  const [uuid, setUuid] = useState('b831381d-6324-4d53-ad4f-8cda48b30811');
-  const [encryption, setEncryption] = useState('none');
-  const [flow, setFlow] = useState('xtls-rprx-vision');
-  const [transport, setTransport] = useState<'tcp' | 'ws' | 'grpc' | 'http'>('tcp');
-  const [security, setSecurity] = useState<'none' | 'tls' | 'reality'>('tls');
-  const [sni, setSni] = useState('www.snapchat.com');
-  const [fingerprint, setFingerprint] = useState('chrome');
-  const [alpn, setAlpn] = useState('h2, http/1.1');
-  const [allowInsecure, setAllowInsecure] = useState(false);
+  const [mode, setMode] = useState<'visual' | 'editor'>(initialConfig?.mode || 'visual');
+  const [protocol, setProtocol] = useState<'VLESS' | 'VMess' | 'Trojan' | 'Shadowsocks'>(
+    initialConfig?.protocol || 'VLESS'
+  );
+  const [server, setServer] = useState(initialConfig?.server || 'xray.arnatunnel.net');
+  const [port, setPort] = useState(initialConfig?.port ?? 443);
+  const [uuid, setUuid] = useState(initialConfig?.uuid || 'b831381d-6324-4d53-ad4f-8cda48b30811');
+  const [encryption, setEncryption] = useState(initialConfig?.encryption || 'none');
+  const [flow, setFlow] = useState(initialConfig?.flow || 'xtls-rprx-vision');
+  const [transport, setTransport] = useState<'tcp' | 'ws' | 'grpc' | 'http'>(
+    initialConfig?.transport || 'tcp'
+  );
+  const [security, setSecurity] = useState<'none' | 'tls' | 'reality'>(
+    initialConfig?.security || 'tls'
+  );
+  const [sni, setSni] = useState(initialConfig?.sni || 'www.snapchat.com');
+  const [fingerprint, setFingerprint] = useState(initialConfig?.fingerprint || 'chrome');
+  const [alpn, setAlpn] = useState(initialConfig?.alpn || 'h2, http/1.1');
+  const [allowInsecure, setAllowInsecure] = useState(initialConfig?.allowInsecure ?? false);
 
-  const [jsonConfig, setJsonConfig] = useState(`{
+  const [jsonConfig, setJsonConfig] = useState(
+    initialConfig?.jsonConfig ||
+      `{
   "outbounds": [
     {
       "protocol": "vless",
@@ -64,7 +76,8 @@ export const V2RayConfig: React.FC<V2RayConfigProps> = ({
       }
     }
   ]
-}`);
+}`
+  );
 
   const handleFormat = () => {
     try {
@@ -89,20 +102,52 @@ export const V2RayConfig: React.FC<V2RayConfigProps> = ({
   };
 
   const handleConnect = () => {
+    let effectiveServer = server.trim();
+    let effectivePort = port;
+    let effectiveSni = sni.trim();
+    let effectiveProtocol = protocol;
+    let effectiveTransport = transport;
+    let effectiveSecurity = security;
+    let effectiveAlpn = alpn;
+
+    if (mode === 'editor') {
+      try {
+        const parsed = JSON.parse(jsonConfig);
+        const ob = parsed?.outbounds?.[0];
+        if (ob) {
+          const proto = String(ob.protocol || '').toLowerCase();
+          if (proto === 'vless') effectiveProtocol = 'VLESS';
+          else if (proto === 'vmess') effectiveProtocol = 'VMess';
+          else if (proto === 'trojan') effectiveProtocol = 'Trojan';
+          else if (proto === 'shadowsocks') effectiveProtocol = 'Shadowsocks';
+          const vnext = ob.settings?.vnext?.[0] || ob.settings?.servers?.[0];
+          if (vnext?.address) effectiveServer = String(vnext.address);
+          if (vnext?.port) effectivePort = Number(vnext.port) || effectivePort;
+          if (ob.streamSettings?.network) effectiveTransport = ob.streamSettings.network;
+          if (ob.streamSettings?.security) effectiveSecurity = ob.streamSettings.security;
+          const tlsSet = ob.streamSettings?.tlsSettings || ob.streamSettings?.realitySettings;
+          if (tlsSet?.serverName) effectiveSni = String(tlsSet.serverName);
+          if (Array.isArray(tlsSet?.alpn)) effectiveAlpn = tlsSet.alpn.join(', ');
+        }
+      } catch {
+        // fallback to visual fields if JSON is partial
+      }
+    }
+
     onSaveAndConnect({
       mode,
-      protocol,
-      server,
-      port,
+      protocol: effectiveProtocol,
+      server: effectiveServer,
+      port: effectivePort,
       uuid,
       encryption,
       flow,
-      transport,
+      transport: effectiveTransport,
       path: '/',
-      security,
-      sni,
+      security: effectiveSecurity,
+      sni: effectiveSni,
       fingerprint,
-      alpn,
+      alpn: effectiveAlpn,
       allowInsecure,
       jsonConfig,
     });
@@ -408,7 +453,13 @@ export const V2RayConfig: React.FC<V2RayConfigProps> = ({
         onClick={handleConnect}
         className="w-full py-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs uppercase tracking-widest transition-all shadow-lg shadow-emerald-950"
       >
-        {t.connect}
+        {isConnected
+          ? isAr
+            ? `تطبيق ${protocol} على الـ VPN النشط`
+            : `Apply ${protocol} to Active VPN`
+          : isAr
+          ? `تطبيق والاتصال عبر ${protocol}`
+          : t.connect}
       </button>
     </div>
   );

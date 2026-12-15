@@ -22,33 +22,80 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLParameters
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 class ArnaVpnService : VpnService() {
 
     private enum class RelayType {
         DIRECT_PROTECTED,
         SOCKS5_PROXY,
-        HTTP_CONNECT_PROXY
+        HTTP_CONNECT_PROXY,
+        TLS_SNI_PROXY
     }
 
     private data class UpstreamRelay(
         val type: RelayType,
         val host: String = "",
-        val port: Int = 0
+        val port: Int = 0,
+        val sniHost: String = "",
+        val usePayload: Boolean = false,
+        val payloadText: String = "",
+        val allowInsecure: Boolean = true
+    )
+
+    private data class TunnelProfile(
+        val protocol: String = "custom_sni",
+        val mode: String = "Custom SNI",
+        val serverName: String = "Arna Server",
+        val serverHost: String = "",
+        val serverPort: Int = 443,
+        val sniHost: String = "",
+        val preserveSni: Boolean = true,
+        val usePayload: Boolean = false,
+        val payloadText: String = "",
+        val useProxy: Boolean = false,
+        val proxyHost: String = "",
+        val proxyPort: Int = 8080,
+        val dnsResolver: String = "1.1.1.1",
+        val udpForwarding: Boolean = true,
+        val dnsLeakProtection: Boolean = true,
+        val killSwitch: Boolean = false,
+        val allowInsecure: Boolean = true
     )
 
     companion object {
         const val ACTION_START = "com.arnatunnel.app.START_VPN"
+        const val ACTION_APPLY_CONFIG = "com.arnatunnel.app.APPLY_CONFIG"
         const val ACTION_STOP = "com.arnatunnel.app.STOP_VPN"
+        const val EXTRA_PROTOCOL = "extra_protocol"
         const val EXTRA_SERVER_NAME = "extra_server_name"
         const val EXTRA_SERVER_HOST = "extra_server_host"
         const val EXTRA_SERVER_PORT = "extra_server_port"
         const val EXTRA_SNI_HOST = "extra_sni_host"
         const val EXTRA_MODE = "extra_mode"
+        const val EXTRA_PRESERVE_SNI = "extra_preserve_sni"
+        const val EXTRA_USE_PAYLOAD = "extra_use_payload"
+        const val EXTRA_PAYLOAD = "extra_payload"
+        const val EXTRA_USE_PROXY = "extra_use_proxy"
+        const val EXTRA_PROXY_HOST = "extra_proxy_host"
+        const val EXTRA_PROXY_PORT = "extra_proxy_port"
+        const val EXTRA_DNS_SERVER = "extra_dns_server"
+        const val EXTRA_UDP_FORWARDING = "extra_udp_forwarding"
+        const val EXTRA_DNS_LEAK_PROTECTION = "extra_dns_leak_protection"
+        const val EXTRA_KILL_SWITCH = "extra_kill_switch"
+        const val EXTRA_ALLOW_INSECURE = "extra_allow_insecure"
 
         private const val CHANNEL_ID = "arna_vpn_channel"
         private const val NOTIFICATION_ID = 1001
@@ -61,6 +108,26 @@ class ArnaVpnService : VpnService() {
 
         @Volatile
         var activeServerName: String = ""
+            internal set
+
+        @Volatile
+        var activeProtocol: String = "custom_sni"
+            internal set
+
+        @Volatile
+        var activeMode: String = "Custom SNI"
+            internal set
+
+        @Volatile
+        var activeSniHost: String = ""
+            internal set
+
+        @Volatile
+        var activeServerPort: Int = 443
+            internal set
+
+        @Volatile
+        var activeRelayLabel: String = "DIRECT_PROTECTED"
             internal set
 
         @Volatile
@@ -98,6 +165,7 @@ class ArnaVpnService : VpnService() {
     private var socksServer: ServerSocket? = null
     private val tproxyStarted = AtomicBoolean(false)
     private val activeRelay = AtomicReference(UpstreamRelay(RelayType.DIRECT_PROTECTED))
+    private val activeProfile = AtomicReference(TunnelProfile())
     private val executor = Executors.newCachedThreadPool()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -106,31 +174,92 @@ class ArnaVpnService : VpnService() {
             return START_NOT_STICKY
         }
 
-        val serverName = intent?.getStringExtra(EXTRA_SERVER_NAME).orEmpty().ifBlank { "Arna Server" }
-        val serverHost = intent?.getStringExtra(EXTRA_SERVER_HOST).orEmpty()
-        val serverPort = intent?.getIntExtra(EXTRA_SERVER_PORT, 443) ?: 443
-        val sniHost = intent?.getStringExtra(EXTRA_SNI_HOST).orEmpty()
-        val mode = intent?.getStringExtra(EXTRA_MODE).orEmpty().ifBlank { "Custom SNI" }
+        val profile = parseProfileFromIntent(intent)
+        val isReconfigure = intent?.action == ACTION_APPLY_CONFIG && isRunning && tunInterface != null
 
-        startVpnTunnel(serverName, serverHost, serverPort, sniHost, mode)
+        if (isReconfigure) {
+            applyUpdatedProfile(profile)
+        } else {
+            startVpnTunnel(profile, notifyState = "connected")
+        }
         return START_STICKY
     }
 
-    private fun startVpnTunnel(
-        serverName: String,
-        serverHost: String,
-        serverPort: Int,
-        sniHost: String,
-        mode: String
-    ) {
-        stopResourcesOnly()
-        txBytes.set(0L)
-        rxBytes.set(0L)
+    private fun parseProfileFromIntent(intent: Intent?): TunnelProfile {
+        val portExtra = intent?.getIntExtra(EXTRA_SERVER_PORT, 443) ?: 443
+        val proxyPortExtra = intent?.getIntExtra(EXTRA_PROXY_PORT, 8080) ?: 8080
+        return TunnelProfile(
+            protocol = intent?.getStringExtra(EXTRA_PROTOCOL).orEmpty().ifBlank { "custom_sni" },
+            mode = intent?.getStringExtra(EXTRA_MODE).orEmpty().ifBlank { "Custom SNI" },
+            serverName = intent?.getStringExtra(EXTRA_SERVER_NAME).orEmpty().ifBlank { "Arna Server" },
+            serverHost = intent?.getStringExtra(EXTRA_SERVER_HOST).orEmpty(),
+            serverPort = if (portExtra in 1..65535) portExtra else 443,
+            sniHost = intent?.getStringExtra(EXTRA_SNI_HOST).orEmpty().trim(),
+            preserveSni = intent?.getBooleanExtra(EXTRA_PRESERVE_SNI, true) ?: true,
+            usePayload = intent?.getBooleanExtra(EXTRA_USE_PAYLOAD, false) ?: false,
+            payloadText = intent?.getStringExtra(EXTRA_PAYLOAD).orEmpty(),
+            useProxy = intent?.getBooleanExtra(EXTRA_USE_PROXY, false) ?: false,
+            proxyHost = intent?.getStringExtra(EXTRA_PROXY_HOST).orEmpty().trim(),
+            proxyPort = if (proxyPortExtra in 1..65535) proxyPortExtra else 8080,
+            dnsResolver = intent?.getStringExtra(EXTRA_DNS_SERVER).orEmpty().ifBlank { "1.1.1.1" },
+            udpForwarding = intent?.getBooleanExtra(EXTRA_UDP_FORWARDING, true) ?: true,
+            dnsLeakProtection = intent?.getBooleanExtra(EXTRA_DNS_LEAK_PROTECTION, true) ?: true,
+            killSwitch = intent?.getBooleanExtra(EXTRA_KILL_SWITCH, false) ?: false,
+            allowInsecure = intent?.getBooleanExtra(EXTRA_ALLOW_INSECURE, true) ?: true
+        )
+    }
+
+    private fun updateCompanionTelemetry(profile: TunnelProfile, relayType: RelayType) {
+        activeServerName = profile.serverName
+        activeProtocol = profile.protocol
+        activeMode = profile.mode
+        activeSniHost = profile.sniHost
+        activeServerPort = profile.serverPort
+        activeRelayLabel = relayType.name
+    }
+
+    private fun applyUpdatedProfile(profile: TunnelProfile) {
+        val prev = activeProfile.get()
+        createNotificationChannel()
+        startForeground(NOTIFICATION_ID, buildNotification(profile))
+
+        val prevDns = extractDnsIp(prev.dnsResolver)
+        val nextDns = extractDnsIp(profile.dnsResolver)
+        val needsTunRebuild =
+            prevDns != nextDns ||
+                prev.udpForwarding != profile.udpForwarding ||
+                prev.dnsLeakProtection != profile.dnsLeakProtection ||
+                prev.killSwitch != profile.killSwitch
+
+        if (needsTunRebuild) {
+            startVpnTunnel(profile, notifyState = "reconfigured")
+            return
+        }
+
+        // Hot-swap relay/protocol/mode/SNI/payload without tearing down the TUN interface
+        activeProfile.set(profile)
         activeRelay.set(UpstreamRelay(RelayType.DIRECT_PROTECTED))
-        activeServerName = serverName
+        updateCompanionTelemetry(profile, RelayType.DIRECT_PROTECTED)
+
+        val nm = getSystemService(NotificationManager::class.java)
+        nm?.notify(NOTIFICATION_ID, buildNotification(profile))
+        stateListener?.invoke("reconfigured")
+
+        scheduleRelayDetection(profile)
+    }
+
+    private fun startVpnTunnel(profile: TunnelProfile, notifyState: String) {
+        stopResourcesOnly()
+        if (notifyState == "connected") {
+            txBytes.set(0L)
+            rxBytes.set(0L)
+        }
+        activeProfile.set(profile)
+        activeRelay.set(UpstreamRelay(RelayType.DIRECT_PROTECTED))
+        updateCompanionTelemetry(profile, RelayType.DIRECT_PROTECTED)
 
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification(serverName, mode))
+        startForeground(NOTIFICATION_ID, buildNotification(profile))
 
         // 1. Start embedded RFC 1928 SOCKS5 server (TCP CONNECT + UDP ASSOCIATE) using protected sockets
         val localSocksPort = startLocalSocks5Server()
@@ -139,17 +268,25 @@ class ArnaVpnService : VpnService() {
             return
         }
 
-        // 2. Establish full device-wide 0.0.0.0/0 TUN interface with DNS + self-exclusion
+        // 2. Establish full device-wide 0.0.0.0/0 TUN interface with selected DNS & self-exclusion
+        val primaryDns = extractDnsIp(profile.dnsResolver)
         val builder = Builder()
-            .setSession("Arna tunnel - $serverName")
+            .setSession("Arna tunnel · ${profile.protocol.uppercase()} · ${profile.serverName}")
             .setMtu(TUN_MTU)
             .addAddress(TUN_IPV4, 32)
             .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
-            .addDnsServer("8.8.8.8")
+            .addDnsServer(primaryDns)
+
+        if (!profile.dnsLeakProtection && primaryDns != "8.8.8.8") {
+            builder.addDnsServer("8.8.8.8")
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
+        }
+
+        if (!profile.killSwitch) {
+            builder.allowBypass()
         }
 
         try {
@@ -170,6 +307,10 @@ class ArnaVpnService : VpnService() {
         tunInterface = establishedTun
 
         // 3. Write hev-socks5-tunnel YAML config pointing to 127.0.0.1:<localSocksPort>
+        val udpEnabled =
+            profile.udpForwarding ||
+                profile.mode.equals("Hysteria UDP", ignoreCase = true) ||
+                profile.protocol.equals("hysteria", ignoreCase = true)
         val configFile = File(filesDir, "hev-tunnel.yml")
         val yamlConfig = """
             tunnel:
@@ -180,7 +321,7 @@ class ArnaVpnService : VpnService() {
             socks5:
               port: $localSocksPort
               address: 127.0.0.1
-              udp: 'udp'
+              udp: '${if (udpEnabled) "udp" else "tcp"}'
             misc:
               task-stack-size: 81920
               connect-timeout: 10000
@@ -206,16 +347,43 @@ class ArnaVpnService : VpnService() {
             start()
         }
 
-        stateListener?.invoke("connected")
+        stateListener?.invoke(notifyState)
 
-        // 5. Asynchronously check if configured server acts as a live upstream SOCKS5/HTTP relay
-        val cleanHost = serverHost.substringBefore(":").trim()
-        val targetPort = if (serverPort in 1..65535) serverPort else 443
-        if (cleanHost.isNotEmpty() && !isDocumentationIp(cleanHost)) {
-            executor.execute {
-                detectUpstreamRelay(cleanHost, targetPort, mode, sniHost)
-            }
+        // 5. Asynchronously check & activate configured upstream relay (SOCKS5 / HTTP Payload / TLS SNI)
+        scheduleRelayDetection(profile)
+    }
+
+    private fun extractDnsIp(raw: String): String {
+        val match = Regex("\\b(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})\\b").find(raw)
+        val ip = match?.groupValues?.getOrNull(1)
+        return if (!ip.isNullOrBlank()) ip else "1.1.1.1"
+    }
+
+    private fun scheduleRelayDetection(profile: TunnelProfile) {
+        if (profile.mode.equals("Direct", ignoreCase = true)) {
+            activeRelay.set(UpstreamRelay(RelayType.DIRECT_PROTECTED))
+            activeRelayLabel = RelayType.DIRECT_PROTECTED.name
+            return
         }
+
+        val candidateHost = if (profile.useProxy && profile.proxyHost.isNotBlank()) {
+            profile.proxyHost.substringBefore(":").trim()
+        } else {
+            profile.serverHost.substringBefore(":").trim()
+        }
+        val candidatePort = if (profile.useProxy && profile.proxyHost.isNotBlank()) {
+            profile.proxyPort
+        } else {
+            profile.serverPort
+        }
+
+        if (candidateHost.isEmpty() || isDocumentationIp(candidateHost)) {
+            return
+        }
+
+        executor.execute(Runnable {
+            detectUpstreamRelay(candidateHost, candidatePort, profile)
+        })
     }
 
     private fun isDocumentationIp(host: String): Boolean {
@@ -226,19 +394,124 @@ class ArnaVpnService : VpnService() {
             host.equals("localhost", ignoreCase = true)
     }
 
-    private fun detectUpstreamRelay(host: String, port: Int, mode: String, sniHost: String) {
-        // Test SOCKS5 proxy capability first if user entered a real custom proxy port (e.g. 1080, 10808)
-        if (tryProbeSocks5Proxy(host, port)) {
-            activeRelay.set(UpstreamRelay(RelayType.SOCKS5_PROXY, host, port))
+    private fun detectUpstreamRelay(host: String, port: Int, profile: TunnelProfile) {
+        if (profile != activeProfile.get()) return
+
+        val effectiveSni = profile.sniHost.ifBlank { host }
+
+        // 1. Test SOCKS5 proxy capability first (V2Ray / SSH dynamic / SOCKS5 node)
+        if (!profile.mode.equals("Custom Payload", ignoreCase = true) && tryProbeSocks5Proxy(host, port)) {
+            val relay = UpstreamRelay(RelayType.SOCKS5_PROXY, host, port)
+            activeRelay.set(relay)
+            activeRelayLabel = RelayType.SOCKS5_PROXY.name
+            stateListener?.invoke("reconfigured")
             return
         }
 
-        // Test HTTP CONNECT proxy capability if custom proxy mode or HTTP proxy port
-        if ((mode.contains("Payload", ignoreCase = true) || port in listOf(80, 8080, 8000, 3128, 8888)) &&
-            tryProbeHttpConnectProxy(host, port, sniHost)
+        // 2. Test HTTP CONNECT proxy capability with configured custom payload
+        if (profile.mode.contains("Payload", ignoreCase = true) ||
+            profile.useProxy ||
+            profile.usePayload ||
+            port in listOf(80, 8080, 8000, 3128, 8888)
         ) {
-            activeRelay.set(UpstreamRelay(RelayType.HTTP_CONNECT_PROXY, host, port))
+            if (tryProbeHttpConnectProxy(host, port, effectiveSni, profile.usePayload, profile.payloadText)) {
+                val relay = UpstreamRelay(
+                    type = RelayType.HTTP_CONNECT_PROXY,
+                    host = host,
+                    port = port,
+                    sniHost = effectiveSni,
+                    usePayload = profile.usePayload,
+                    payloadText = profile.payloadText
+                )
+                activeRelay.set(relay)
+                activeRelayLabel = RelayType.HTTP_CONNECT_PROXY.name
+                stateListener?.invoke("reconfigured")
+                return
+            }
         }
+
+        // 3. Test SSL/TLS SNI tunnel proxy capability (Custom SNI / SSL-SSH / SSL-OVPN / V2Ray TLS)
+        if (profile.mode.contains("SNI", ignoreCase = true) ||
+            profile.protocol in listOf("custom_sni", "ssl_ssh", "ssl_ovpn", "v2ray") ||
+            port in listOf(443, 8443)
+        ) {
+            if (tryProbeTlsSniProxy(host, port, effectiveSni, profile.usePayload, profile.payloadText, profile.allowInsecure)) {
+                val relay = UpstreamRelay(
+                    type = RelayType.TLS_SNI_PROXY,
+                    host = host,
+                    port = port,
+                    sniHost = effectiveSni,
+                    usePayload = profile.usePayload,
+                    payloadText = profile.payloadText,
+                    allowInsecure = profile.allowInsecure
+                )
+                activeRelay.set(relay)
+                activeRelayLabel = RelayType.TLS_SNI_PROXY.name
+                stateListener?.invoke("reconfigured")
+            }
+        }
+    }
+
+    private fun expandPayloadTemplate(
+        template: String,
+        targetHost: String,
+        targetPort: Int,
+        sniHost: String
+    ): String {
+        if (template.isBlank()) {
+            val hostHeader = sniHost.ifBlank { "$targetHost:$targetPort" }
+            return "CONNECT $targetHost:$targetPort HTTP/1.1\r\nHost: $hostHeader\r\nConnection: Keep-Alive\r\n\r\n"
+        }
+        val normalized = template
+            .replace("[host_port]", "$targetHost:$targetPort")
+            .replace("[host]", sniHost.ifBlank { targetHost })
+            .replace("[port]", targetPort.toString())
+            .replace("[sni]", sniHost.ifBlank { targetHost })
+            .replace("[protocol]", "HTTP/1.1")
+            .replace("[ua]", "ArnaTunnel/1.0 (Android)")
+            .replace("[crlf]", "\r\n")
+            .replace("[lf]", "\n")
+            .replace("[cr]", "\r")
+        return if (normalized.endsWith("\r\n\r\n")) normalized else "$normalized\r\n\r\n"
+    }
+
+    private fun createTlsSocket(
+        host: String,
+        port: Int,
+        sniHost: String,
+        allowInsecure: Boolean,
+        timeoutMs: Int
+    ): SSLSocket {
+        val baseSock = Socket()
+        protect(baseSock)
+        baseSock.connect(InetSocketAddress(host, port), timeoutMs)
+        baseSock.soTimeout = timeoutMs
+
+        val factory: SSLSocketFactory = if (allowInsecure) {
+            val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+            })
+            val sc = SSLContext.getInstance("TLS")
+            sc.init(null, trustAll, SecureRandom())
+            sc.socketFactory
+        } else {
+            SSLSocketFactory.getDefault() as SSLSocketFactory
+        }
+
+        val sslSock = factory.createSocket(baseSock, host, port, true) as SSLSocket
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && sniHost.isNotBlank() && !isIpLiteral(sniHost)) {
+            val params: SSLParameters = sslSock.sslParameters
+            params.serverNames = listOf(SNIHostName(sniHost))
+            sslSock.sslParameters = params
+        }
+        sslSock.startHandshake()
+        return sslSock
+    }
+
+    private fun isIpLiteral(value: String): Boolean {
+        return value.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")) || value.contains(":")
     }
 
     private fun tryProbeSocks5Proxy(host: String, port: Int): Boolean {
@@ -265,7 +538,13 @@ class ArnaVpnService : VpnService() {
         }
     }
 
-    private fun tryProbeHttpConnectProxy(host: String, port: Int, sniHost: String): Boolean {
+    private fun tryProbeHttpConnectProxy(
+        host: String,
+        port: Int,
+        sniHost: String,
+        usePayload: Boolean,
+        payloadText: String
+    ): Boolean {
         var sock: Socket? = null
         return try {
             sock = Socket()
@@ -274,15 +553,51 @@ class ArnaVpnService : VpnService() {
             sock.soTimeout = 1800
             val out = sock.getOutputStream()
             val inp = BufferedInputStream(sock.getInputStream())
-            val req = buildString {
-                append("CONNECT 1.1.1.1:443 HTTP/1.1\r\n")
-                append("Host: ").append(sniHost.ifBlank { "1.1.1.1:443" }).append("\r\n")
-                append("Connection: Keep-Alive\r\n\r\n")
+            val req = if (usePayload && payloadText.isNotBlank()) {
+                expandPayloadTemplate(payloadText, "1.1.1.1", 443, sniHost)
+            } else {
+                buildString {
+                    append("CONNECT 1.1.1.1:443 HTTP/1.1\r\n")
+                    append("Host: ").append(sniHost.ifBlank { "1.1.1.1:443" }).append("\r\n")
+                    append("Connection: Keep-Alive\r\n\r\n")
+                }
             }
             out.write(req.toByteArray(StandardCharsets.US_ASCII))
             out.flush()
             val statusLine = readLineAscii(inp) ?: return false
-            statusLine.contains(" 200 ")
+            statusLine.contains(" 200 ") || statusLine.contains(" 101 ")
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                sock?.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun tryProbeTlsSniProxy(
+        host: String,
+        port: Int,
+        sniHost: String,
+        usePayload: Boolean,
+        payloadText: String,
+        allowInsecure: Boolean
+    ): Boolean {
+        var sock: SSLSocket? = null
+        return try {
+            sock = createTlsSocket(host, port, sniHost, allowInsecure, 2200)
+            val out = sock.getOutputStream()
+            val inp = BufferedInputStream(sock.getInputStream())
+            val req = if (usePayload && payloadText.isNotBlank()) {
+                expandPayloadTemplate(payloadText, "1.1.1.1", 443, sniHost)
+            } else {
+                "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: ${sniHost.ifBlank { "1.1.1.1:443" }}\r\nConnection: Keep-Alive\r\n\r\n"
+            }
+            out.write(req.toByteArray(StandardCharsets.US_ASCII))
+            out.flush()
+            val statusLine = readLineAscii(inp) ?: return false
+            statusLine.contains(" 200 ") || statusLine.contains(" 101 ")
         } catch (_: Exception) {
             false
         } finally {
@@ -430,8 +745,14 @@ class ArnaVpnService : VpnService() {
             }
         } else if (relay.type == RelayType.HTTP_CONNECT_PROXY && relay.host.isNotEmpty() && relay.port > 0) {
             try {
-                val viaHttp = connectViaUpstreamHttp(relay.host, relay.port, targetHost, targetPort)
+                val viaHttp = connectViaUpstreamHttp(relay, targetHost, targetPort)
                 if (viaHttp != null) return viaHttp
+            } catch (_: Exception) {
+            }
+        } else if (relay.type == RelayType.TLS_SNI_PROXY && relay.host.isNotEmpty() && relay.port > 0) {
+            try {
+                val viaTls = connectViaUpstreamTlsSni(relay, targetHost, targetPort)
+                if (viaTls != null) return viaTls
             } catch (_: Exception) {
             }
         }
@@ -500,18 +821,21 @@ class ArnaVpnService : VpnService() {
     }
 
     private fun connectViaUpstreamHttp(
-        proxyHost: String,
-        proxyPort: Int,
+        relay: UpstreamRelay,
         targetHost: String,
         targetPort: Int
     ): Socket? {
         val sock = Socket()
         protect(sock)
-        sock.connect(InetSocketAddress(proxyHost, proxyPort), 5000)
+        sock.connect(InetSocketAddress(relay.host, relay.port), 5000)
         sock.soTimeout = 5000
         val out = sock.getOutputStream()
         val inp = BufferedInputStream(sock.getInputStream())
-        val req = "CONNECT $targetHost:$targetPort HTTP/1.1\r\nHost: $targetHost:$targetPort\r\nConnection: Keep-Alive\r\n\r\n"
+        val req = if (relay.usePayload && relay.payloadText.isNotBlank()) {
+            expandPayloadTemplate(relay.payloadText, targetHost, targetPort, relay.sniHost)
+        } else {
+            "CONNECT $targetHost:$targetPort HTTP/1.1\r\nHost: ${relay.sniHost.ifBlank { "$targetHost:$targetPort" }}\r\nConnection: Keep-Alive\r\n\r\n"
+        }
         out.write(req.toByteArray(StandardCharsets.US_ASCII))
         out.flush()
 
@@ -523,7 +847,45 @@ class ArnaVpnService : VpnService() {
             val h = readLineAscii(inp) ?: break
             if (h.isEmpty()) break
         }
-        if (!status.contains(" 200 ")) {
+        if (!status.contains(" 200 ") && !status.contains(" 101 ")) {
+            sock.close()
+            return null
+        }
+        sock.soTimeout = 0
+        return sock
+    }
+
+    private fun connectViaUpstreamTlsSni(
+        relay: UpstreamRelay,
+        targetHost: String,
+        targetPort: Int
+    ): Socket? {
+        val sock = createTlsSocket(
+            host = relay.host,
+            port = relay.port,
+            sniHost = relay.sniHost,
+            allowInsecure = relay.allowInsecure,
+            timeoutMs = 5000
+        )
+        val out = sock.getOutputStream()
+        val inp = BufferedInputStream(sock.getInputStream())
+        val req = if (relay.usePayload && relay.payloadText.isNotBlank()) {
+            expandPayloadTemplate(relay.payloadText, targetHost, targetPort, relay.sniHost)
+        } else {
+            "CONNECT $targetHost:$targetPort HTTP/1.1\r\nHost: ${relay.sniHost.ifBlank { "$targetHost:$targetPort" }}\r\nConnection: Keep-Alive\r\n\r\n"
+        }
+        out.write(req.toByteArray(StandardCharsets.US_ASCII))
+        out.flush()
+
+        val status = readLineAscii(inp) ?: run {
+            sock.close()
+            return null
+        }
+        while (true) {
+            val h = readLineAscii(inp) ?: break
+            if (h.isEmpty()) break
+        }
+        if (!status.contains(" 200 ") && !status.contains(" 101 ")) {
             sock.close()
             return null
         }
@@ -798,7 +1160,7 @@ class ArnaVpnService : VpnService() {
         }
     }
 
-    private fun buildNotification(serverName: String, mode: String): Notification {
+    private fun buildNotification(profile: TunnelProfile): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -819,9 +1181,10 @@ class ArnaVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val sniLabel = if (profile.sniHost.isNotBlank()) " · ${profile.sniHost}" else ""
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Arna tunnel · متصل (0.0.0.0/0)")
-            .setContentText("$serverName · $mode")
+            .setContentTitle("Arna tunnel · ${profile.protocol.uppercase()} (${profile.serverPort})")
+            .setContentText("${profile.serverName} · ${profile.mode}$sniLabel")
             .setSmallIcon(R.drawable.ic_launcher)
             .setOngoing(true)
             .setContentIntent(openPending)

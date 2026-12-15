@@ -15,7 +15,10 @@ import { ProtocolType, LanguageCode, ThemeAccent } from '../../types/vpn';
 import { THEMES } from '../../utils/theme';
 
 interface ProtocolsHubProps {
+  activeProtocol?: ProtocolType;
+  isConnected?: boolean;
   onSelectProtocol: (protocol: ProtocolType) => void;
+  onActivateProtocol?: (protocol: ProtocolType) => void;
   onOpenImport?: () => void;
   onOpenHelp?: (topic?: string) => void;
   language: LanguageCode;
@@ -23,7 +26,10 @@ interface ProtocolsHubProps {
 }
 
 export const ProtocolsHub: React.FC<ProtocolsHubProps> = ({
+  activeProtocol = 'custom_sni',
+  isConnected = false,
   onSelectProtocol,
+  onActivateProtocol,
   onOpenHelp,
   language,
   themeAccent,
@@ -97,7 +103,7 @@ export const ProtocolsHub: React.FC<ProtocolsHubProps> = ({
             </span>
           </h2>
           <p className="text-[11px] text-slate-400">
-            {isAr ? 'اختر البروتوكول الأنسب لشبكتك أو ثغرة باقة الإنترنت لديك' : 'Select a tunneling protocol engineered for your carrier'}
+            {isAr ? 'اختر البروتوكول وسيتم تطبيقه مباشرة على نفق VPN' : 'Select a tunneling protocol to apply directly to the VPN'}
           </p>
         </div>
 
@@ -116,26 +122,56 @@ export const ProtocolsHub: React.FC<ProtocolsHubProps> = ({
       <div className="space-y-2.5">
         {protocols.map((proto) => {
           const Icon = proto.icon;
+          const isCurrent = activeProtocol === proto.id;
           return (
-            <button
+            <div
               key={proto.id}
               onClick={() => onSelectProtocol(proto.id)}
-              className={`w-full p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 ${theme.borderClass} hover:bg-slate-850 transition-all flex items-center justify-between text-start group shadow-sm active:scale-[0.99]`}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelectProtocol(proto.id);
+                }
+              }}
+              className={`w-full p-3.5 rounded-2xl border transition-all flex items-center justify-between text-start group shadow-sm cursor-pointer active:scale-[0.99] ${
+                isCurrent
+                  ? `${theme.bgDeepClass} ${theme.borderActiveClass} shadow-md`
+                  : `bg-slate-900/90 border-slate-800 hover:border-slate-700`
+              }`}
             >
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 min-w-0 flex-1">
                 <div
-                  className={`w-10 h-10 rounded-xl flex items-center justify-center border transition-all shrink-0 ${theme.bgDeepClass} ${theme.borderClass} ${theme.textClass}`}
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center border transition-all shrink-0 ${
+                    isCurrent
+                      ? `${theme.solidBgClass} ${theme.solidTextClass} border-transparent`
+                      : `${theme.bgDeepClass} ${theme.borderClass} ${theme.textClass}`
+                  }`}
                 >
                   <Icon className="w-5 h-5" />
                 </div>
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-bold text-xs font-mono text-white transition-colors">
                       {proto.title}
                     </span>
-                    {proto.badge && (
+                    {isCurrent && (
                       <span
-                        className={`text-[9px] font-mono px-1.5 py-0.2 rounded border font-bold ${theme.bgSoftClass} ${theme.textLightClass} ${theme.borderClass}`}
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded font-bold ${theme.solidBgClass} ${theme.solidTextClass}`}
+                      >
+                        {isConnected
+                          ? isAr
+                            ? 'نشط في النفق'
+                            : 'ACTIVE IN VPN'
+                          : isAr
+                          ? 'محدد'
+                          : 'SELECTED'}
+                      </span>
+                    )}
+                    {!isCurrent && proto.badge && (
+                      <span
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border font-bold ${theme.bgSoftClass} ${theme.textLightClass} ${theme.borderClass}`}
                       >
                         {proto.badge}
                       </span>
@@ -145,8 +181,22 @@ export const ProtocolsHub: React.FC<ProtocolsHubProps> = ({
                 </div>
               </div>
 
-              <ChevronRight className={`w-4 h-4 text-slate-500 ${theme.textClass} transition-all shrink-0 ${isAr ? 'rotate-180' : ''}`} />
-            </button>
+              <div className="flex items-center gap-1.5 shrink-0 ms-2">
+                {onActivateProtocol && !isCurrent && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onActivateProtocol(proto.id);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-xl text-[10px] font-mono font-bold ${theme.bgSoftClass} border ${theme.borderClass} ${theme.textLightClass} hover:opacity-90`}
+                  >
+                    {isAr ? 'تطبيق' : 'Use'}
+                  </button>
+                )}
+                <ChevronRight className={`w-4 h-4 text-slate-500 ${theme.textClass} transition-all shrink-0 ${isAr ? 'rotate-180' : ''}`} />
+              </div>
+            </div>
           );
         })}
       </div>
