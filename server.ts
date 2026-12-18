@@ -346,8 +346,18 @@ function sanitizeOfflineSnapshot(html: string, finalUrl: string): { title: strin
   return { title, cleanHtml };
 }
 
+function sanitizeAntiProxyHtml(html: string): string {
+  return html
+    .replace(/<meta[^>]+http-equiv=["']?Content-Security-Policy["']?[^>]*>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?(?:document\.documentElement\.style\.display\s*=\s*["']none["']|\(window\.top\s*\|\|\s*window\)\.location\.replace)[\s\S]*?<\/script>/gi, '');
+}
+
 function buildInjectedHead(finalUrl: string, lite: boolean, vpnActive: boolean): string {
   const safeBase = finalUrl.replace(/"/g, '&quot;');
+  const visibilityCss = `<style id="arna-proxy-fix">
+      html, body { display: block !important; visibility: visible !important; opacity: 1 !important; overflow: auto !important; }
+      .adb-wall, #vj-adb { display: none !important; }
+    </style>`;
   const liteCss = lite
     ? `<style id="arna-lite-style">
         img { max-width: 100% !important; height: auto !important; }
@@ -358,13 +368,16 @@ function buildInjectedHead(finalUrl: string, lite: boolean, vpnActive: boolean):
 
   return `
     <base href="${safeBase}" target="_self" />
+    ${visibilityCss}
     ${liteCss}
     <script>
       (function() {
         var currentUrl = ${JSON.stringify(finalUrl)};
         var liteMode = ${JSON.stringify(lite)};
         var vpnMode = ${JSON.stringify(vpnActive)};
+        window.VJ = Object.assign(window.VJ || {}, { adb: 'off', banner: 0 });
         try {
+          document.documentElement.style.display = '';
           window.parent.postMessage({ type: 'ARNA_WEBVIEW_URL', url: currentUrl }, '*');
         } catch (e) {}
 
@@ -399,10 +412,10 @@ function buildInjectedHead(finalUrl: string, lite: boolean, vpnActive: boolean):
           if (!form || !form.tagName || form.tagName !== 'FORM') return;
           form.removeAttribute('target');
           var method = (form.getAttribute('method') || 'GET').toUpperCase();
-          if (method === 'GET') {
-            var action = form.getAttribute('action') || currentUrl;
-            try {
-              var u = new URL(action, currentUrl);
+          var action = form.getAttribute('action') || currentUrl;
+          try {
+            var u = new URL(action, currentUrl);
+            if (method === 'GET') {
               var fd = new FormData(form);
               fd.forEach(function(val, key) {
                 u.searchParams.set(key, String(val));
@@ -410,8 +423,10 @@ function buildInjectedHead(finalUrl: string, lite: boolean, vpnActive: boolean):
               var proxied = '/api/web-proxy?url=' + encodeURIComponent(u.toString()) + '&lite=' + (liteMode ? '1' : '0') + '&vpn=' + (vpnMode ? '1' : '0');
               ev.preventDefault();
               window.location.href = proxied;
-            } catch (e) {}
-          }
+            } else {
+              form.setAttribute('action', '/api/web-proxy?url=' + encodeURIComponent(u.toString()) + '&lite=' + (liteMode ? '1' : '0') + '&vpn=' + (vpnMode ? '1' : '0'));
+            }
+          } catch (e) {}
         }, true);
       })();
     </script>
@@ -641,10 +656,11 @@ async function startServer() {
     res.json({ ok: true, receivedBytes });
   });
 
-  app.get('/api/web-proxy', async (req, res) => {
+  const handleWebProxy = async (req: express.Request, res: express.Response) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
     const lite = req.query.lite !== '0';
     const vpnActive = req.query.vpn === '1';
+    const isPost = req.method === 'POST';
 
     if (!rawUrl) {
       res.status(400).send('Missing url parameter');
@@ -670,35 +686,50 @@ async function startServer() {
     }
 
     const cacheKey = `${parsedUrl.toString()}::lite=${lite ? 1 : 0}`;
-    const cached = pageCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-      res.status(200);
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.setHeader('X-Arna-Cache', 'HIT');
-      res.send(cached.html);
-      return;
+    if (!isPost) {
+      const cached = pageCache.get(cacheKey);
+      if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+        res.status(200);
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('X-Arna-Cache', 'HIT');
+        res.send(cached.html);
+        return;
+      }
     }
 
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 11000);
+      const timeout = setTimeout(() => controller.abort(), 14000);
 
       const headers: Record<string, string> = {
         'User-Agent':
           'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
+        Origin: parsedUrl.origin,
+        Referer: parsedUrl.toString(),
       };
 
       if (vpnActive) {
         headers['X-Arna-Tunnel'] = 'active';
       }
 
+      let bodyPayload: string | undefined;
+      if (isPost && req.body && typeof req.body === 'object') {
+        const params = new URLSearchParams();
+        for (const [k, v] of Object.entries(req.body as Record<string, unknown>)) {
+          params.append(k, String(v ?? ''));
+        }
+        bodyPayload = params.toString();
+        headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      }
+
       const upstream = await fetch(parsedUrl.toString(), {
-        method: 'GET',
+        method: isPost ? 'POST' : 'GET',
         redirect: 'follow',
         signal: controller.signal,
         headers,
+        body: bodyPayload,
       });
 
       clearTimeout(timeout);
@@ -715,7 +746,7 @@ async function startServer() {
       }
 
       let html = await upstream.text();
-      html = html.replace(/<meta[^>]+http-equiv=["']?Content-Security-Policy["']?[^>]*>/gi, '');
+      html = sanitizeAntiProxyHtml(html);
 
       if (lite) {
         html = optimizeForWeakInternet(html);
@@ -728,15 +759,17 @@ async function startServer() {
         html = `${injection}\n${html}`;
       }
 
-      if (pageCache.size >= MAX_CACHE_ITEMS) {
-        const oldestKey = pageCache.keys().next().value;
-        if (oldestKey) pageCache.delete(oldestKey);
+      if (!isPost) {
+        if (pageCache.size >= MAX_CACHE_ITEMS) {
+          const oldestKey = pageCache.keys().next().value;
+          if (oldestKey) pageCache.delete(oldestKey);
+        }
+        pageCache.set(cacheKey, { html, finalUrl, timestamp: Date.now() });
       }
-      pageCache.set(cacheKey, { html, finalUrl, timestamp: Date.now() });
 
       res.status(200);
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.setHeader('X-Arna-Cache', 'MISS');
+      res.setHeader('X-Arna-Cache', isPost ? 'POST' : 'MISS');
       res.send(html);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Connection failed';
@@ -757,14 +790,17 @@ async function startServer() {
         <body>
           <div class="card">
             <h2>تعذر الوصول السريع للموقع</h2>
-            <p>قد يكون الاتصال بطيئاً أو الموقع يفرض حماية مؤقتة (${message.replace(/</g, '&lt;')}). جرب تشغيل <b>بروكسي التطبيق</b> من الشريط العلوي أو التبديل إلى <b>الوضع المباشر</b>.</p>
+            <p>قد يكون الاتصال بطيئاً أو الموقع يفرض حماية مؤقتة (${message.replace(/</g, '&lt;')}). جرب الضغط على <b>مباشر</b> لفتح الموقع مباشرة.</p>
             <div class="url">${parsedUrl.toString().replace(/</g, '&lt;')}</div>
           </div>
         </body>
         </html>
       `);
     }
-  });
+  };
+
+  app.get('/api/web-proxy', handleWebProxy);
+  app.post('/api/web-proxy', express.urlencoded({ extended: true }), handleWebProxy);
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

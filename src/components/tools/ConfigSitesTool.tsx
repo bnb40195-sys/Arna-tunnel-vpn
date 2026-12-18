@@ -271,7 +271,6 @@ export const ConfigSitesTool: React.FC<ConfigSitesToolProps> = ({
   const [activeSite, setActiveSite] = useState<ConfigSiteItem | null>(null);
   const [currentBrowserUrl, setCurrentBrowserUrl] = useState<string>('');
   const [liteMode, setLiteMode] = useState<boolean>(true);
-  const [browserMode, setBrowserMode] = useState<'proxy' | 'direct'>('proxy');
   const [iframeKey, setIframeKey] = useState<number>(0);
   const [isLoadingFrame, setIsLoadingFrame] = useState<boolean>(false);
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
@@ -296,7 +295,6 @@ export const ConfigSitesTool: React.FC<ConfigSitesToolProps> = ({
     }
     setActiveSite(site);
     setCurrentBrowserUrl(site.url);
-    setBrowserMode('proxy');
     setIsLoadingFrame(true);
     setIframeKey((k) => k + 1);
   };
@@ -315,9 +313,7 @@ export const ConfigSitesTool: React.FC<ConfigSitesToolProps> = ({
   };
 
   const iframeSrc = activeSite
-    ? browserMode === 'proxy'
-      ? `/api/web-proxy?url=${encodeURIComponent(activeSite.url)}&lite=${liteMode ? '1' : '0'}&vpn=${isVpnConnected ? '1' : '0'}`
-      : activeSite.url
+    ? `/api/web-proxy?url=${encodeURIComponent(activeSite.url)}&lite=${liteMode ? '1' : '0'}&vpn=${isVpnConnected ? '1' : '0'}`
     : '';
 
   const filteredSites = CONFIG_CREATOR_SITES.filter((site) => {
@@ -588,45 +584,31 @@ export const ConfigSitesTool: React.FC<ConfigSitesToolProps> = ({
 
             {/* Speed / Data Saver Bar */}
             <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-              <div className="flex items-center gap-1.5">
+              {window.ArnaAndroidVpn?.openExternalUrl ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    setBrowserMode('proxy');
-                    setIsLoadingFrame(true);
-                    setIframeKey((k) => k + 1);
-                  }}
-                  className={`px-2.5 py-1 rounded-lg border font-bold transition-all ${
-                    browserMode === 'proxy'
-                      ? `${theme.solidBgClass} ${theme.solidTextClass} ${theme.borderActiveClass}`
-                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {isAr ? 'عرض مدمج' : 'In-App'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBrowserMode('direct');
-                    setIsLoadingFrame(true);
-                    setIframeKey((k) => k + 1);
-                  }}
-                  className={`px-2.5 py-1 rounded-lg border font-bold transition-all flex items-center gap-1 ${
-                    browserMode === 'direct'
-                      ? `${theme.solidBgClass} ${theme.solidTextClass} ${theme.borderActiveClass}`
-                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
-                  }`}
+                  onClick={() => window.ArnaAndroidVpn?.openExternalUrl?.(currentBrowserUrl || activeSite.url)}
+                  className="px-2.5 py-1 rounded-lg border font-bold transition-all flex items-center gap-1 bg-slate-900 border-slate-800 text-slate-300 hover:text-white"
                 >
                   <ExternalLink className="w-3 h-3" />
                   <span>{isAr ? 'مباشر' : 'Direct'}</span>
                 </button>
-              </div>
+              ) : (
+                <a
+                  href={currentBrowserUrl || activeSite.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2.5 py-1 rounded-lg border font-bold transition-all flex items-center gap-1 bg-slate-900 border-slate-800 text-slate-300 hover:text-white"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>{isAr ? 'مباشر' : 'Direct'}</span>
+                </a>
+              )}
 
               <button
                 type="button"
                 onClick={() => {
                   setLiteMode((prev) => !prev);
-                  setBrowserMode('proxy');
                   setIsLoadingFrame(true);
                   setIframeKey((k) => k + 1);
                 }}
@@ -661,7 +643,7 @@ export const ConfigSitesTool: React.FC<ConfigSitesToolProps> = ({
               title={activeSite.name}
               onLoad={() => setIsLoadingFrame(false)}
               className="w-full h-full border-0 bg-white"
-              sandbox="allow-forms allow-scripts allow-same-origin"
+              sandbox="allow-forms allow-scripts allow-same-origin allow-popups"
             />
           </div>
         </div>

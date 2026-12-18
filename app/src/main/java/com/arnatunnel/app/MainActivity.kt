@@ -22,6 +22,10 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.StandardCharsets
 
 class MainActivity : AppCompatActivity() {
 
@@ -134,6 +138,25 @@ class MainActivity : AppCompatActivity() {
                     startService(stopIntent)
                 }
                 notifyWebVpnState("disconnected")
+            }
+        }
+
+        @JavascriptInterface
+        fun openExternalUrl(url: String) {
+            val trimmed = url.trim()
+            if (!trimmed.startsWith("https://", ignoreCase = true) &&
+                !trimmed.startsWith("http://", ignoreCase = true)
+            ) {
+                return
+            }
+            runOnUiThread {
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -257,6 +280,10 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest
             ): WebResourceResponse? {
                 val url = request.url
+                if (url.host == "appassets.androidplatform.net" && url.path == "/api/web-proxy") {
+                    return handleNativeWebProxy(url)
+                }
+
                 val direct = assetLoader.shouldInterceptRequest(url)
                 if (direct != null) return direct
 
@@ -307,6 +334,162 @@ class MainActivity : AppCompatActivity() {
         if (::webView.isInitialized) {
             val state = if (ArnaVpnService.isRunning) "connected" else "disconnected"
             notifyWebVpnState(state)
+        }
+    }
+
+    private fun isAllowedProxyHost(host: String): Boolean {
+        val clean = host.lowercase().removePrefix("www.")
+        val allowed = listOf(
+            "vpnjantit.com", "sshocean.com", "sshkit.com", "sshs8.com", "cybertunnel.org",
+            "fastssh.com", "mytunneling.com", "globalssh.net", "jagoanssh.com", "lionssh.com",
+            "opentunnel.net", "akunssh.net", "finessh.com", "cyberssh.com", "createssh.com",
+            "howdy.id", "sshmax.net", "vpnsplit.com", "bestv2ray.com", "sshstores.net",
+            "freevpn.us", "check-host.net", "ping.pe", "dnschecker.org", "sslshopper.com",
+            "bgp.he.net", "yougetsignal.com", "mxtoolbox.com", "radar.cloudflare.com"
+        )
+        return allowed.any { clean == it || clean.endsWith(".$it") }
+    }
+
+    private fun handleNativeWebProxy(requestUri: Uri): WebResourceResponse {
+        val rawUrl = requestUri.getQueryParameter("url").orEmpty().trim()
+        val lite = requestUri.getQueryParameter("lite") != "0"
+        val vpnActive = requestUri.getQueryParameter("vpn") == "1"
+
+        val parsed = try {
+            Uri.parse(rawUrl)
+        } catch (_: Exception) {
+            null
+        }
+        val scheme = parsed?.scheme?.lowercase().orEmpty()
+        val host = parsed?.host.orEmpty()
+        if (parsed == null || (scheme != "http" && scheme != "https") || !isAllowedProxyHost(host)) {
+            val blocked = "<html><body style='background:#070b14;color:#e2e8f0;font-family:sans-serif;padding:24px;'>Invalid or blocked URL</body></html>"
+            return WebResourceResponse("text/html", "UTF-8", ByteArrayInputStream(blocked.toByteArray(StandardCharsets.UTF_8)))
+        }
+
+        return try {
+            var currentUrl = rawUrl
+            var conn: HttpURLConnection? = null
+            for (hop in 0..4) {
+                val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 12000
+                    readTimeout = 12000
+                    setRequestProperty(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                    )
+                    setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    setRequestProperty("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+                }
+                val code = c.responseCode
+                if (code in 300..399) {
+                    val loc = c.getHeaderField("Location")
+                    c.disconnect()
+                    if (loc.isNullOrBlank()) {
+                        conn = c
+                        break
+                    }
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    continue
+                }
+                conn = c
+                break
+            }
+
+            val finalConn = conn ?: throw IllegalStateException("No upstream connection")
+            val statusCode = finalConn.responseCode
+            val contentTypeHeader = finalConn.contentType ?: "text/html; charset=utf-8"
+            val stream = if (statusCode >= 400) finalConn.errorStream ?: finalConn.inputStream else finalConn.inputStream
+            val rawBytes = stream?.readBytes() ?: ByteArray(0)
+            finalConn.disconnect()
+
+            if (!contentTypeHeader.contains("text/html", ignoreCase = true) &&
+                !contentTypeHeader.contains("application/xhtml+xml", ignoreCase = true)
+            ) {
+                val mime = contentTypeHeader.substringBefore(";").trim().ifBlank { "application/octet-stream" }
+                return WebResourceResponse(mime, "UTF-8", ByteArrayInputStream(rawBytes))
+            }
+
+            var html = String(rawBytes, StandardCharsets.UTF_8)
+            html = html
+                .replace(Regex("<meta[^>]+http-equiv=[\"']?Content-Security-Policy[\"']?[^>]*>", RegexOption.IGNORE_CASE), "")
+                .replace(
+                    Regex(
+                        "<script\\b[^>]*>[\\s\\S]*?(?:document\\.documentElement\\.style\\.display\\s*=\\s*[\"']none[\"']|\\(window\\.top\\s*\\|\\|\\s*window\\)\\.location\\.replace)[\\s\\S]*?</script>",
+                        RegexOption.IGNORE_CASE
+                    ),
+                    ""
+                )
+
+            if (lite) {
+                html = html
+                    .replace(
+                        Regex(
+                            "<script[^>]+(?:googlesyndication|doubleclick|googletagmanager|google-analytics|adsterra|popads|propellerads|mgid|taboola|facebook\\.net)[^>]*>[\\s\\S]*?</script>",
+                            RegexOption.IGNORE_CASE
+                        ),
+                        ""
+                    )
+                    .replace(Regex("<ins[^>]+adsbygoogle[^>]*>[\\s\\S]*?</ins>", RegexOption.IGNORE_CASE), "")
+            }
+
+            val safeBase = currentUrl.replace("\"", "&quot;")
+            val jsonUrl = JSONObject.quote(currentUrl)
+            val liteStr = if (lite) "1" else "0"
+            val vpnStr = if (vpnActive) "1" else "0"
+            val injection = """
+                <base href="$safeBase" target="_self" />
+                <style id="arna-proxy-fix">
+                  html, body { display: block !important; visibility: visible !important; opacity: 1 !important; overflow: auto !important; }
+                  .adb-wall, #vj-adb { display: none !important; }
+                </style>
+                <script>
+                  (function() {
+                    var currentUrl = $jsonUrl;
+                    window.VJ = Object.assign(window.VJ || {}, { adb: 'off', banner: 0 });
+                    try {
+                      document.documentElement.style.display = '';
+                      window.parent.postMessage({ type: 'ARNA_WEBVIEW_URL', url: currentUrl }, '*');
+                    } catch (e) {}
+                    document.addEventListener('click', function(ev) {
+                      var el = ev.target;
+                      while (el && el.tagName !== 'A') el = el.parentElement;
+                      if (!el || !el.getAttribute) return;
+                      var href = el.getAttribute('href');
+                      if (!href || href.startsWith('#') || href.startsWith('javascript:') || href.startsWith('mailto:')) return;
+                      try {
+                        var resolved = new URL(href, currentUrl).toString();
+                        if (resolved.indexOf('http://') === 0 || resolved.indexOf('https://') === 0) {
+                          ev.preventDefault();
+                          window.location.href = '/api/web-proxy?url=' + encodeURIComponent(resolved) + '&lite=$liteStr&vpn=$vpnStr';
+                        }
+                      } catch (e) {}
+                    }, true);
+                  })();
+                </script>
+            """.trimIndent()
+
+            html = if (Regex("<head[^>]*>", RegexOption.IGNORE_CASE).containsMatchIn(html)) {
+                html.replaceFirst(Regex("<head[^>]*>", RegexOption.IGNORE_CASE)) { m -> "${m.value}\n$injection" }
+            } else {
+                "$injection\n$html"
+            }
+
+            val headers = mapOf(
+                "Cache-Control" to "no-store",
+                "Access-Control-Allow-Origin" to "*"
+            )
+            WebResourceResponse("text/html", "UTF-8", 200, "OK", headers, ByteArrayInputStream(html.toByteArray(StandardCharsets.UTF_8)))
+        } catch (err: Exception) {
+            val safeErr = (err.message ?: "Connection failed").replace("<", "&lt;")
+            val safeUrl = rawUrl.replace("<", "&lt;")
+            val fallbackHtml = """
+                <!DOCTYPE html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+                <style>body{margin:0;padding:24px;background:#070b14;color:#e2e8f0;font-family:sans-serif;text-align:center}.card{max-width:420px;margin:24px auto;background:#0f172a;border:1px solid #1e293b;border-radius:20px;padding:20px}h2{color:#34d399;font-size:17px}p{color:#94a3b8;font-size:13px}.u{font-family:monospace;font-size:12px;color:#38bdf8;word-break:break-all;background:#020617;padding:8px;border-radius:10px}</style>
+                </head><body><div class="card"><h2>تعذر فتح الموقع</h2><p>تعذر تحميل الصفحة ($safeErr). جرب الضغط على زر <b>مباشر</b> بالأعلى لفتح الموقع في المتصفح.</p><div class="u">$safeUrl</div></div></body></html>
+            """.trimIndent()
+            WebResourceResponse("text/html", "UTF-8", ByteArrayInputStream(fallbackHtml.toByteArray(StandardCharsets.UTF_8)))
         }
     }
 

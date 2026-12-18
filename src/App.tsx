@@ -11,6 +11,7 @@ import {
   NativeVpnPayload
 } from './types/vpn';
 import { INITIAL_SERVERS, INITIAL_LOGS } from './utils/mockData';
+import { READY_MADE_CONFIGS } from './utils/readyConfigs';
 import { THEMES } from './utils/theme';
 
 // Navigation
@@ -36,6 +37,7 @@ declare global {
       ) => void;
       connectWithConfig?: (configJson: string) => void;
       applyConfig?: (configJson: string) => void;
+      openExternalUrl?: (url: string) => void;
       disconnect: () => void;
     };
     onArnaNativeVpnStateChanged?: (state: string, txBytes: number, rxBytes: number) => void;
@@ -349,7 +351,16 @@ export default function App() {
     }
     return allServers[0] || INITIAL_SERVERS[0];
   });
-  const [activeConfigName, setActiveConfigName] = useState<string | null>('OOREDOO Free (Some Areas)');
+  const [activePreset, setActivePreset] = useState<ExportableConfigFile>(() =>
+    safeReadStorage('arna_active_preset_v1', READY_MADE_CONFIGS[0])
+  );
+  const [activeConfigName, setActiveConfigName] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem('arna_active_config_name_v1') || READY_MADE_CONFIGS[0].name;
+    } catch {
+      return READY_MADE_CONFIGS[0].name;
+    }
+  });
   const [liveStats, setLiveStats] = useState({
     rxBytes: 0,
     txBytes: 0,
@@ -406,6 +417,17 @@ export default function App() {
       // ignore
     }
   }, [protocolConfigs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('arna_active_preset_v1', JSON.stringify(activePreset));
+      if (activeConfigName) {
+        localStorage.setItem('arna_active_config_name_v1', activeConfigName);
+      }
+    } catch {
+      // ignore
+    }
+  }, [activePreset, activeConfigName]);
 
   useEffect(() => {
     try {
@@ -567,19 +589,29 @@ export default function App() {
     return { host, port };
   };
 
+  const getModeForProtocol = (proto: ProtocolType, port?: number): AbrTunnelConfig['connectionMode'] => {
+    if (proto === 'dnstt') return 'SlowDNS';
+    if (proto === 'hysteria') return 'Hysteria UDP';
+    if (proto === 'ssh' || proto === 'openvpn') {
+      return port === 80 || port === 8080 || port === 3128 ? 'Custom Payload' : 'Direct';
+    }
+    return 'Custom SNI';
+  };
+
   const buildNativePayload = (overrides?: {
     protocol?: ProtocolType;
     abrConfig?: AbrTunnelConfig;
     selectedServer?: VpnServer;
     protocolConfigs?: ProtocolConfigsMap;
     settings?: AppSettings;
+    activePreset?: ExportableConfigFile;
     useProtocolEndpoint?: boolean;
   }): NativeVpnPayload => {
-    const effProto = overrides?.protocol ?? selectedProtocol;
     const effAbr = overrides?.abrConfig ?? abrConfig;
     const effServer = overrides?.selectedServer ?? selectedServer;
     const effProtoConfigs = overrides?.protocolConfigs ?? protocolConfigs;
     const effSettings = overrides?.settings ?? settings;
+    const effPreset = overrides?.activePreset ?? activePreset ?? READY_MADE_CONFIGS[0];
 
     const srvParsed = parseHostPort(effServer.ip, 443);
     const hasExplicitHomePort = effAbr.selectedPort.startsWith('P ');
@@ -587,6 +619,49 @@ export default function App() {
       ? parseInt(effAbr.selectedPort.replace('P ', ''), 10) || srvParsed.port
       : srvParsed.port;
 
+    // When Custom Setup is OFF, run strictly using the selected carrier/ready config's OWN protocol, SNI, port & payload
+    if (!effAbr.customSetup) {
+      const presetProto: ProtocolType = effPreset.protocol || 'custom_sni';
+      const presetPort = hasExplicitHomePort ? homePort : effPreset.port || srvParsed.port || 443;
+      const presetMode = getModeForProtocol(presetProto, presetPort);
+      const isDocIp =
+        srvParsed.host.startsWith('198.51.100.') ||
+        srvParsed.host.startsWith('203.0.113.') ||
+        srvParsed.host.startsWith('192.0.2.');
+      const presetServerHost =
+        isDocIp && effPreset.server ? parseHostPort(effPreset.server, presetPort).host : srvParsed.host || effPreset.server || '1.1.1.1';
+      const presetSni = (effPreset.sniHost || '').trim();
+      const presetPayload = effPreset.payloadText || '';
+      const presetUsePayload = Boolean(presetPayload.trim()) && presetMode !== 'Direct';
+      const presetUseProxy = presetProto === 'ssh' || presetProto === 'openvpn' || presetMode === 'Custom Payload';
+
+      return {
+        protocol: presetProto,
+        connectionMode: presetMode,
+        serverName: effPreset.shortTitle || effPreset.name || effServer.name,
+        serverHost: presetServerHost,
+        serverPort: presetPort,
+        sniHost: presetSni,
+        preserveSni: true,
+        usePayload: presetUsePayload,
+        payloadText: presetPayload,
+        useProxy: presetUseProxy,
+        proxyHost: '',
+        proxyPort: 8080,
+        dnsResolver: presetProto === 'dnstt' ? effProtoConfigs.dnstt.dnsResolver || '1.1.1.1' : effProtoConfigs.custom_sni.dnsResolver || '1.1.1.1',
+        udpForwarding: effSettings.udpForwarding || presetMode === 'Hysteria UDP' || presetProto === 'hysteria',
+        dnsLeakProtection: effSettings.dnsLeakProtection,
+        killSwitch: effSettings.killSwitch,
+        autoReconnect: effSettings.autoReconnect,
+        allowInsecure: true,
+        alpn: 'h2, http/1.1',
+        transport: presetProto === 'hysteria' ? 'udp' : 'tcp',
+        security: presetMode === 'Custom SNI' || presetProto === 'v2ray' ? 'tls' : 'none',
+        nameserver: presetProto === 'dnstt' ? effProtoConfigs.dnstt.nameserver : '',
+      };
+    }
+
+    const effProto = overrides?.protocol ?? selectedProtocol;
     let serverHost = srvParsed.host || '1.1.1.1';
     let serverPort = homePort || 443;
     let sniHost = (effAbr.customSni || '').trim();
@@ -933,30 +1008,17 @@ export default function App() {
 
   const handleApplyExportableConfig = (cfg: ExportableConfigFile) => {
     const proto: ProtocolType = cfg.protocol || 'custom_sni';
-    const mode: AbrTunnelConfig['connectionMode'] =
-      proto === 'custom_sni' || proto === 'ssl_ssh'
-        ? 'Custom SNI'
-        : proto === 'dnstt'
-        ? 'SlowDNS'
-        : proto === 'hysteria'
-        ? 'Hysteria UDP'
-        : 'Custom Payload';
-
     const nextAbr: AbrTunnelConfig = {
       ...abrConfig,
-      selectedPort: `P ${cfg.port}`,
-      customSetup: true,
-      connectionMode: mode,
-      customSni: cfg.sniHost || abrConfig.customSni,
-      useTcpPayload: Boolean(cfg.payloadText),
-      tcpPayloadText: cfg.payloadText || abrConfig.tcpPayloadText,
+      selectedPort: 'AUTO',
+      customSetup: false,
     };
 
-    setAbrConfig(nextAbr);
+    setActivePreset(cfg);
     setActiveConfigName(cfg.name);
-    setSelectedProtocol(proto);
+    setAbrConfig(nextAbr);
 
-    addLog('INFO', `تم تحميل الكونفيج: ${cfg.name} (${cfg.sniHost || cfg.server})`);
+    addLog('INFO', `تم تشغيل كونفيج ${cfg.shortTitle || cfg.name} ببروتوكوله الخاص (${proto.toUpperCase()})`);
     if (cfg.notes) {
       addLog('INFO', `ملاحظة الكونفيج: ${cfg.notes}`);
     }
@@ -964,17 +1026,19 @@ export default function App() {
 
     if (connectionState === 'connected') {
       applyChangesToActiveVpn(
-        buildNativePayload({ protocol: proto, abrConfig: nextAbr }),
-        `كونفيج ${cfg.name}`
+        buildNativePayload({ protocol: proto, abrConfig: nextAbr, activePreset: cfg }),
+        `كونفيج ${cfg.shortTitle || cfg.name}`
       );
     }
   };
 
   const handleUpdateAbrConfig = (updates: Partial<AbrTunnelConfig>) => {
     const nextAbr: AbrTunnelConfig = { ...abrConfig, ...updates };
-    // Sync protocol when connection mode is explicitly changed on Home
     let nextProtocol: ProtocolType = selectedProtocol;
-    if (updates.connectionMode) {
+
+    if (updates.customSetup === false) {
+      nextProtocol = activePreset.protocol || 'custom_sni';
+    } else if (updates.connectionMode) {
       if (updates.connectionMode === 'SlowDNS') nextProtocol = 'dnstt';
       else if (updates.connectionMode === 'Hysteria UDP') nextProtocol = 'hysteria';
       else if (updates.connectionMode === 'Custom SNI' && (selectedProtocol === 'dnstt' || selectedProtocol === 'hysteria')) {
@@ -988,12 +1052,10 @@ export default function App() {
     }
 
     setAbrConfig(nextAbr);
-    if (updates.customSni !== undefined) {
-      setActiveConfigName(null);
-    }
 
     if (connectionState === 'connected') {
       const hasTextOnlyChange =
+        nextAbr.customSetup &&
         (updates.customSni !== undefined || updates.tcpPayloadText !== undefined) &&
         updates.selectedPort === undefined &&
         updates.connectionMode === undefined &&
@@ -1008,13 +1070,20 @@ export default function App() {
           );
         }, 850);
       } else {
-        const reason = updates.connectionMode
-          ? `وضع ${updates.connectionMode}`
-          : updates.selectedPort
-          ? `المنفذ ${updates.selectedPort}`
-          : 'إعداد مخصص';
+        const reason =
+          updates.customSetup === false
+            ? `كونفيج ${activePreset.shortTitle || activePreset.name}`
+            : updates.connectionMode
+            ? `وضع ${updates.connectionMode}`
+            : updates.selectedPort
+            ? `المنفذ ${updates.selectedPort}`
+            : 'إعداد مخصص';
         applyChangesToActiveVpn(
-          buildNativePayload({ protocol: nextProtocol, abrConfig: nextAbr }),
+          buildNativePayload({
+            protocol: nextProtocol,
+            abrConfig: nextAbr,
+            activePreset: updates.customSetup === false ? activePreset : undefined,
+          }),
           reason
         );
       }
@@ -1151,6 +1220,7 @@ export default function App() {
               onUpdateAbrConfig={handleUpdateAbrConfig}
               onApplyConfig={handleApplyExportableConfig}
               activeConfigName={activeConfigName}
+              activePreset={activePreset}
               onOpenLogs={() => handleOpenTool('logs')}
               onOpenVpnShare={() => handleOpenTool('vpn_share')}
               liveStats={liveStats}

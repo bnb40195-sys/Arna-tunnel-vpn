@@ -50,6 +50,7 @@ interface AbrHomeViewProps {
   onUpdateAbrConfig: (updates: Partial<AbrTunnelConfig>) => void;
   onApplyConfig: (config: ExportableConfigFile) => void;
   activeConfigName?: string | null;
+  activePreset?: ExportableConfigFile;
   onOpenLogs?: () => void;
   onOpenVpnShare?: () => void;
   onAddServer?: (server: Omit<VpnServer, 'id'>) => void;
@@ -134,6 +135,7 @@ export const AbrHomeView: React.FC<AbrHomeViewProps> = ({
   onUpdateAbrConfig,
   onApplyConfig,
   activeConfigName,
+  activePreset: activePresetProp,
   onOpenLogs,
   onOpenVpnShare,
   onAddServer,
@@ -219,13 +221,13 @@ export const AbrHomeView: React.FC<AbrHomeViewProps> = ({
 
   const displaySelected = getLocalizedServer(selectedServer, language);
 
-  // Active carrier preset matching current SNI or config name
+  // Active carrier preset matching current prop or config name
   const activePreset =
+    activePresetProp ||
     READY_MADE_CONFIGS.find(
-      (c) =>
-        (activeConfigName && c.name === activeConfigName) ||
-        c.sniHost.toLowerCase() === abrConfig.customSni.trim().toLowerCase()
-    ) || READY_MADE_CONFIGS[0];
+      (c) => activeConfigName && (c.name === activeConfigName || c.shortTitle === activeConfigName)
+    ) ||
+    READY_MADE_CONFIGS[0];
 
   const activeModeObj =
     CONNECTION_MODES.find((m) => m.id === abrConfig.connectionMode) || CONNECTION_MODES[1];
@@ -273,7 +275,13 @@ export const AbrHomeView: React.FC<AbrHomeViewProps> = ({
               className="w-full px-3 py-2 rounded-xl bg-[#070b14] border border-slate-800 hover:border-slate-700 flex items-center justify-between text-xs font-mono font-bold text-white transition-all"
             >
               <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-              <span>{abrConfig.selectedPort === 'AUTO' ? txt.autoPortLabel : abrConfig.selectedPort}</span>
+              <span>
+                {abrConfig.selectedPort === 'AUTO'
+                  ? !abrConfig.customSetup && activePreset.port
+                    ? `${txt.autoPortLabel} (${activePreset.port})`
+                    : txt.autoPortLabel
+                  : abrConfig.selectedPort}
+              </span>
               <ChevronDown className="w-3.5 h-3.5 text-slate-400 opacity-60" />
             </button>
           </div>
@@ -511,7 +519,9 @@ export const AbrHomeView: React.FC<AbrHomeViewProps> = ({
           <div className="text-slate-400 truncate">
             {isAr ? 'الوضع:' : 'Mode:'}{' '}
             <span className="text-slate-200 font-bold">
-              {abrConfig.connectionMode}
+              {abrConfig.customSetup
+                ? abrConfig.connectionMode
+                : activePreset.shortTitle || activePreset.name}
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -695,7 +705,6 @@ export const AbrHomeView: React.FC<AbrHomeViewProps> = ({
                         key={idx}
                         onClick={() => {
                           onApplyConfig(cfg);
-                          onUpdateAbrConfig({ customSetup: false });
                           setIsSelectorDropdownOpen(false);
                         }}
                         className={`w-full p-3 rounded-2xl border flex items-center justify-between gap-2.5 transition-all ${
