@@ -400,7 +400,7 @@ class MainActivity : AppCompatActivity() {
             val finalConn = conn ?: throw IllegalStateException("No upstream connection")
             val statusCode = finalConn.responseCode
             val contentTypeHeader = finalConn.contentType ?: "text/html; charset=utf-8"
-            val stream = if (statusCode >= 400) finalConn.errorStream ?: finalConn.inputStream else finalConn.inputStream
+            val stream = if (statusCode >= 400) finalConn.errorStream else finalConn.inputStream
             val rawBytes = stream?.readBytes() ?: ByteArray(0)
             finalConn.disconnect()
 
@@ -470,8 +470,10 @@ class MainActivity : AppCompatActivity() {
                 </script>
             """.trimIndent()
 
-            html = if (Regex("<head[^>]*>", RegexOption.IGNORE_CASE).containsMatchIn(html)) {
-                html.replaceFirst(Regex("<head[^>]*>", RegexOption.IGNORE_CASE)) { m -> "${m.value}\n$injection" }
+            val headRegex = Regex("<head[^>]*>", RegexOption.IGNORE_CASE)
+            val headMatch = headRegex.find(html)
+            html = if (headMatch != null) {
+                html.replaceRange(headMatch.range, "${headMatch.value}\n$injection")
             } else {
                 "$injection\n$html"
             }
