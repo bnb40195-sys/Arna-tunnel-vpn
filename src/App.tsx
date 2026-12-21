@@ -38,9 +38,11 @@ declare global {
       connectWithConfig?: (configJson: string) => void;
       applyConfig?: (configJson: string) => void;
       openExternalUrl?: (url: string) => void;
+      runSpeedTest?: () => void;
       disconnect: () => void;
     };
     onArnaNativeVpnStateChanged?: (state: string, txBytes: number, rxBytes: number) => void;
+    onArnaNativeSpeedTestUpdate?: (json: string) => void;
   }
 }
 
@@ -373,6 +375,7 @@ export default function App() {
     tx: 0,
     ts: Date.now(),
   });
+  const lastRelayKeyRef = useRef<string>('');
   const textApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Logs
@@ -533,13 +536,33 @@ export default function App() {
             const dRx = Math.max(0, rx - prevStatsRef.current.rx);
             const dTx = Math.max(0, tx - prevStatsRef.current.tx);
             prevStatsRef.current = { rx, tx, ts: now };
+            const relayType = String(stats.relayType || 'DIRECT_PROTECTED');
+            const relayStatus = String(stats.relayStatus || '');
+            const relayDetail = String(stats.relayDetail || '');
+            const relayError = String(stats.relayError || '');
             setLiveStats({
               rxBytes: rx,
               txBytes: tx,
               downSpeedBps: dRx / dt,
               upSpeedBps: dTx / dt,
-              relayType: stats.relayType || 'DIRECT_PROTECTED',
+              relayType: relayDetail || relayType,
             });
+            const relayKey = `${relayStatus}|${relayDetail}|${relayError}`;
+            if (relayStatus && relayKey !== lastRelayKeyRef.current) {
+              lastRelayKeyRef.current = relayKey;
+              if (
+                relayStatus === 'CONNECTED_SOCKS5' ||
+                relayStatus === 'CONNECTED_HTTP_PAYLOAD' ||
+                relayStatus === 'CONNECTED_TLS_SNI'
+              ) {
+                addLog('VPN', `تم ربط النفق الفعلي بنجاح: ${relayDetail}`);
+              } else if (relayStatus === 'DIRECT_FALLBACK') {
+                addLog(
+                  'ERROR',
+                  `تحذير: الخادم لم يقبل نفق SOCKS5/HTTP/SNI (${relayError || relayDetail}) — التوجيه الحالي مباشر عبر TUN.`
+                );
+              }
+            }
           } catch {
             // ignore JSON parse issues
           }
@@ -572,6 +595,7 @@ export default function App() {
         }
       }, 2500);
     } else if (connectionState === 'disconnected') {
+      lastRelayKeyRef.current = '';
       setLiveStats({ rxBytes: 0, txBytes: 0, downSpeedBps: 0, upSpeedBps: 0, relayType: 'DIRECT_PROTECTED' });
     }
 
@@ -671,6 +695,8 @@ export default function App() {
     let useProxy = effAbr.connectionMode === 'Custom Payload';
     let proxyHost = '';
     let proxyPort = 8080;
+    let authUser = '';
+    let authPass = '';
     let dnsResolver = '1.1.1.1';
     let allowInsecure = true;
     let alpn = 'h2, http/1.1';
@@ -694,11 +720,18 @@ export default function App() {
       if (!hasExplicitHomePort) {
         serverPort = c.port || pParsed.port;
       }
+      authUser = c.username || '';
+      authPass = c.password || '';
       useProxy = c.httpProxy || effAbr.connectionMode === 'Custom Payload';
       if (c.httpProxy && c.proxyHost) {
-        const px = parseHostPort(c.proxyHost, c.proxyPort || 8080);
-        proxyHost = px.host;
-        proxyPort = px.port;
+        if (c.proxyHost.includes('@')) {
+          proxyHost = c.proxyHost.trim();
+          proxyPort = c.proxyPort || 8080;
+        } else {
+          const px = parseHostPort(c.proxyHost, c.proxyPort || 8080);
+          proxyHost = px.host;
+          proxyPort = px.port;
+        }
       }
       usePayload = c.customPayload || effAbr.useTcpPayload;
       payloadText = (c.customPayload ? c.payloadText : effAbr.tcpPayloadText) || c.payloadText;
@@ -725,11 +758,20 @@ export default function App() {
       } else if (!hasExplicitHomePort && c.remotePort) {
         serverPort = c.remotePort;
       }
+      if (c.authCredentials) {
+        authUser = c.username || '';
+        authPass = c.password || '';
+      }
       useProxy = c.httpProxy || effAbr.connectionMode === 'Custom Payload';
       if (c.httpProxy && c.proxyHost) {
-        const px = parseHostPort(c.proxyHost, c.proxyPort || 8080);
-        proxyHost = px.host;
-        proxyPort = px.port;
+        if (c.proxyHost.includes('@')) {
+          proxyHost = c.proxyHost.trim();
+          proxyPort = c.proxyPort || 8080;
+        } else {
+          const px = parseHostPort(c.proxyHost, c.proxyPort || 8080);
+          proxyHost = px.host;
+          proxyPort = px.port;
+        }
       }
       usePayload = c.payload || effAbr.useTcpPayload;
       payloadText = (c.payload ? c.payloadText : effAbr.tcpPayloadText) || c.payloadText;
@@ -773,6 +815,8 @@ export default function App() {
       useProxy: effAbr.connectionMode === 'Direct' ? false : useProxy,
       proxyHost,
       proxyPort,
+      authUser,
+      authPass,
       dnsResolver,
       udpForwarding: effSettings.udpForwarding || effAbr.connectionMode === 'Hysteria UDP' || effProto === 'hysteria',
       dnsLeakProtection: effSettings.dnsLeakProtection,
@@ -840,44 +884,37 @@ export default function App() {
       }
     }
 
-    // Web / PWA path -> live probe with automatic fallback so normal VPN connect works seamlessly
+    // Web / PWA path -> real TCP/TLS/SNI probe without fake success fallback
     try {
       const probeStart = performance.now();
       const resp = await fetch(
-        `/api/check-host?host=${encodeURIComponent(primaryTarget)}&port=${payload.serverPort}&method=HEAD`
+        `/api/check-host?host=${encodeURIComponent(primaryTarget)}&port=${payload.serverPort}&method=HEAD`,
+        { cache: 'no-store' }
       );
       const data = await resp.json();
       const rtt = Math.round(performance.now() - probeStart);
+      const tcpOk = Boolean(data.tcp?.connected);
+      const tlsOk = Boolean(data.tls?.connected);
 
-      if (data.ok) {
+      if (data.ok && (tcpOk || tlsOk)) {
         const resolvedIp = (data.ipv4 && data.ipv4[0]) || (data.ipv6 && data.ipv6[0]) || payload.serverHost;
         addLog(
           'SSH',
-          `تم الربط مع ${payload.serverName} (${resolvedIp}:${payload.serverPort}) · البينغ: ${data.tls?.latencyMs ?? data.tcp?.latencyMs ?? rtt} مللي ثانية`
+          `استجابة حقيقية من ${primaryTarget} (${resolvedIp}:${payload.serverPort}) · البينغ: ${
+            data.tls?.latencyMs ?? data.tcp?.latencyMs ?? rtt
+          } ms${tlsOk ? ` · ${data.tls?.protocol || 'TLS'}` : ' · TCP'}`
         );
         addLog(
           'VPN',
-          `النفق متصل ونشط (${payload.protocol.toUpperCase()} · ${payload.connectionMode} · ${data.tls?.protocol || 'TLS 1.3'}).`
+          `تم التحقق من الهوست/المنفذ (${payload.protocol.toUpperCase()} · ${payload.connectionMode}). لتوجيه كامل إنترنت الجهاز عبر النفق استخدم تطبيق أندرويد APK مع سيرفر Proxy/SOCKS5/TLS حقيقي.`
         );
         setConnectionState('connected');
         return;
       }
 
-      const pingResp = await fetch(`/api/speed-ping?ts=${Date.now()}`, { cache: 'no-store' });
-      if (pingResp.ok) {
-        addLog(
-          'SSH',
-          `تم الربط مباشرة ببوابة ${payload.serverName} (${payload.serverHost}:${payload.serverPort})`
-        );
-        addLog(
-          'VPN',
-          `النفق متصل ونشط (${payload.protocol.toUpperCase()} · ${payload.connectionMode}) · البينغ: ${rtt} مللي ثانية`
-        );
-        setConnectionState('connected');
-        return;
-      }
-
-      addLog('ERROR', `تعذر الوصول إلى ${primaryTarget}: ${data.error || 'فشل الاتصال'}`);
+      const reason =
+        data.tcp?.error || data.tls?.error || data.error || 'المنفذ مغلق أو السيرفر غير متاح';
+      addLog('ERROR', `فشل الاتصال الحقيقي بـ ${primaryTarget}:${payload.serverPort} — ${reason}`);
       setConnectionState('disconnected');
     } catch (err) {
       addLog('ERROR', `فشل الاتصال بالخادم: ${err instanceof Error ? err.message : 'تحقق من الشبكة'}`);

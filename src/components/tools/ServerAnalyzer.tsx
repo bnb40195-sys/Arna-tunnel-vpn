@@ -264,11 +264,25 @@ export const ServerAnalyzer: React.FC<ServerAnalyzerProps> = ({
   const [copiedUrl, setCopiedUrl] = useState(false);
 
   // ---------------- HANDLERS: SERVERS ----------------
+  const parseJsonSafe = async (resp: Response) => {
+    const rawText = await resp.text();
+    try {
+      return JSON.parse(rawText);
+    } catch {
+      throw new Error(
+        isAr
+          ? `استجابة غير صالحة من الخادم (${resp.status})`
+          : `Invalid server response (${resp.status})`
+      );
+    }
+  };
+
   const probeHost = async (rawHost: string, rawPort: number): Promise<LiveProbeResult> => {
     const resp = await fetch(
-      `/api/check-host?host=${encodeURIComponent(rawHost)}&port=${rawPort}&method=HEAD`
+      `/api/check-host?host=${encodeURIComponent(rawHost)}&port=${rawPort}&method=HEAD`,
+      { cache: 'no-store' }
     );
-    const data = await resp.json();
+    const data = await parseJsonSafe(resp);
 
     if (!data.ok) {
       return {
@@ -416,9 +430,10 @@ export const ServerAnalyzer: React.FC<ServerAnalyzerProps> = ({
 
     try {
       const resp = await fetch(
-        `/api/check-host?host=${encodeURIComponent(cleanHost)}&port=${portNum}&method=${encodeURIComponent(hostMethod)}`
+        `/api/check-host?host=${encodeURIComponent(cleanHost)}&port=${portNum}&method=${encodeURIComponent(hostMethod)}`,
+        { cache: 'no-store' }
       );
-      const data = await resp.json();
+      const data = await parseJsonSafe(resp);
 
       if (!data.ok) {
         setHostOutput(
@@ -485,8 +500,11 @@ export const ServerAnalyzer: React.FC<ServerAnalyzerProps> = ({
     setResolvedPrimaryIp('...');
 
     try {
-      const resp = await fetch(`/api/check-host?host=${encodeURIComponent(clean)}&port=443&method=HEAD`);
-      const data = await resp.json();
+      const resp = await fetch(
+        `/api/check-host?host=${encodeURIComponent(clean)}&port=443&method=HEAD`,
+        { cache: 'no-store' }
+      );
+      const data = await parseJsonSafe(resp);
 
       if (!data.ok) {
         setResolvedPrimaryIp('-');
@@ -528,12 +546,75 @@ export const ServerAnalyzer: React.FC<ServerAnalyzerProps> = ({
     setSpeedPing(0);
     setSpeedJitter(0);
 
+    // Use real native Android speed test when running inside APK WebView
+    if (window.ArnaAndroidVpn?.runSpeedTest) {
+      setSpeedStatusText(isAr ? 'جاري قياس البينغ والتذبذب الحقيقي...' : 'Measuring real latency & jitter...');
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          setTestingSpeed(false);
+          setSpeedStatusText(isAr ? 'انتهت مهلة قياس السرعة، حاول مجدداً' : 'Speed test timed out, try again');
+        }
+      }, 35000);
+
+      window.onArnaNativeSpeedTestUpdate = (rawJson: string) => {
+        try {
+          const msg = JSON.parse(rawJson);
+          if (typeof msg.ping === 'number') setSpeedPing(msg.ping);
+          if (typeof msg.jitter === 'number') setSpeedJitter(msg.jitter);
+          if (typeof msg.downloadMbps === 'number') setDownloadMbps(msg.downloadMbps);
+          if (typeof msg.uploadMbps === 'number') setUploadMbps(msg.uploadMbps);
+
+          if (msg.phase === 'ping') {
+            setSpeedStatusText(isAr ? 'جاري قياس البينغ والتذبذب الحقيقي...' : 'Measuring real latency & jitter...');
+          } else if (msg.phase === 'download') {
+            setSpeedStatusText(isAr ? 'جاري قياس سرعة التحميل الفعلية...' : 'Measuring real download throughput...');
+          } else if (msg.phase === 'upload') {
+            setSpeedStatusText(isAr ? 'جاري قياس سرعة الرفع الفعلية...' : 'Measuring real upload throughput...');
+          } else if (msg.phase === 'done') {
+            settled = true;
+            window.clearTimeout(timer);
+            setTestingSpeed(false);
+            setSpeedStatusText(isAr ? 'اكتمل القياس الحقيقي بنجاح' : 'Live speed test completed');
+          } else if (msg.phase === 'error') {
+            settled = true;
+            window.clearTimeout(timer);
+            setTestingSpeed(false);
+            setSpeedStatusText(
+              isAr
+                ? `تعذر القياس: ${msg.error || 'تحقق من الشبكة'}`
+                : `Test failed: ${msg.error || 'Check network'}`
+            );
+          }
+        } catch {
+          // ignore malformed event
+        }
+      };
+
+      try {
+        window.ArnaAndroidVpn.runSpeedTest();
+      } catch (err) {
+        settled = true;
+        window.clearTimeout(timer);
+        setTestingSpeed(false);
+        setSpeedStatusText(
+          isAr
+            ? `تعذر القياس: ${err instanceof Error ? err.message : 'تحقق من الشبكة'}`
+            : `Test failed: ${err instanceof Error ? err.message : 'Check network'}`
+        );
+      }
+      return;
+    }
+
     try {
       setSpeedStatusText(isAr ? 'جاري قياس البينغ والتذبذب الحقيقي...' : 'Measuring real latency & jitter...');
       const pings: number[] = [];
       for (let i = 0; i < 4; i++) {
         const t0 = performance.now();
-        await fetch(`/api/speed-ping?i=${i}&ts=${Date.now()}`, { cache: 'no-store' });
+        const pResp = await fetch(`/api/speed-ping?i=${i}&ts=${Date.now()}`, { cache: 'no-store' });
+        if (!pResp.ok) throw new Error(`HTTP ${pResp.status}`);
+        await pResp.json();
         pings.push(performance.now() - t0);
       }
       const avgPing = pings.reduce((a, b) => a + b, 0) / pings.length;
@@ -547,6 +628,7 @@ export const ServerAnalyzer: React.FC<ServerAnalyzerProps> = ({
       const downBytes = 2 * 1024 * 1024;
       const dStart = performance.now();
       const dResp = await fetch(`/api/speed-payload?bytes=${downBytes}&ts=${Date.now()}`, { cache: 'no-store' });
+      if (!dResp.ok) throw new Error(`HTTP ${dResp.status}`);
       const dBuf = await dResp.arrayBuffer();
       const dSec = Math.max(0.01, (performance.now() - dStart) / 1000);
       const downMbpsReal = (dBuf.byteLength * 8) / (dSec * 1_000_000);
@@ -556,11 +638,12 @@ export const ServerAnalyzer: React.FC<ServerAnalyzerProps> = ({
       const upBytes = 1024 * 1024;
       const upPayload = new Uint8Array(upBytes);
       const uStart = performance.now();
-      await fetch(`/api/speed-upload?ts=${Date.now()}`, {
+      const uResp = await fetch(`/api/speed-upload?ts=${Date.now()}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream' },
         body: upPayload,
       });
+      if (!uResp.ok) throw new Error(`HTTP ${uResp.status}`);
       const uSec = Math.max(0.01, (performance.now() - uStart) / 1000);
       const upMbpsReal = (upBytes * 8) / (uSec * 1_000_000);
       setUploadMbps(Number(upMbpsReal.toFixed(2)));
@@ -1357,22 +1440,26 @@ export const ServerAnalyzer: React.FC<ServerAnalyzerProps> = ({
                 >
                   {isAr ? 'عرض مدمج' : 'In-App'}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBrowserMode('direct');
-                    setIsLoadingFrame(true);
-                    setIframeKey((k) => k + 1);
-                  }}
-                  className={`px-2.5 py-1 rounded-lg border font-bold flex items-center gap-1 ${
-                    browserMode === 'direct'
-                      ? `${theme.solidBgClass} ${theme.solidTextClass} ${theme.borderActiveClass}`
-                      : 'bg-slate-900 border-slate-800 text-slate-400'
-                  }`}
-                >
-                  <ExternalLink className="w-3 h-3" />
-                  <span>{isAr ? 'مباشر' : 'Direct'}</span>
-                </button>
+                {window.ArnaAndroidVpn?.openExternalUrl ? (
+                  <button
+                    type="button"
+                    onClick={() => window.ArnaAndroidVpn?.openExternalUrl?.(activeSiteUrl)}
+                    className="px-2.5 py-1 rounded-lg border font-bold flex items-center gap-1 bg-slate-900 border-slate-800 text-slate-300 hover:text-white"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>{isAr ? 'مباشر' : 'Direct'}</span>
+                  </button>
+                ) : (
+                  <a
+                    href={activeSiteUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-2.5 py-1 rounded-lg border font-bold flex items-center gap-1 bg-slate-900 border-slate-800 text-slate-300 hover:text-white"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>{isAr ? 'مباشر' : 'Direct'}</span>
+                  </a>
+                )}
               </div>
 
               <button

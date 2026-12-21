@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import java.io.BufferedInputStream
 import java.io.DataInputStream
@@ -52,7 +53,15 @@ class ArnaVpnService : VpnService() {
         val sniHost: String = "",
         val usePayload: Boolean = false,
         val payloadText: String = "",
-        val allowInsecure: Boolean = true
+        val allowInsecure: Boolean = true,
+        val authUser: String = "",
+        val authPass: String = ""
+    )
+
+    private data class ConnectedRelay(
+        val socket: Socket,
+        val input: InputStream,
+        val output: OutputStream
     )
 
     private data class TunnelProfile(
@@ -68,6 +77,8 @@ class ArnaVpnService : VpnService() {
         val useProxy: Boolean = false,
         val proxyHost: String = "",
         val proxyPort: Int = 8080,
+        val authUser: String = "",
+        val authPass: String = "",
         val dnsResolver: String = "1.1.1.1",
         val udpForwarding: Boolean = true,
         val dnsLeakProtection: Boolean = true,
@@ -96,11 +107,14 @@ class ArnaVpnService : VpnService() {
         const val EXTRA_DNS_LEAK_PROTECTION = "extra_dns_leak_protection"
         const val EXTRA_KILL_SWITCH = "extra_kill_switch"
         const val EXTRA_ALLOW_INSECURE = "extra_allow_insecure"
+        const val EXTRA_AUTH_USER = "extra_auth_user"
+        const val EXTRA_AUTH_PASS = "extra_auth_pass"
 
         private const val CHANNEL_ID = "arna_vpn_channel"
         private const val NOTIFICATION_ID = 1001
         private const val TUN_IPV4 = "198.18.0.1"
         private const val TUN_MTU = 8500
+        private val HTTP_TUNNEL_OK_REGEX = Regex("^HTTP/\\d\\.\\d\\s+(200|101)\\b", RegexOption.IGNORE_CASE)
 
         @Volatile
         var isRunning: Boolean = false
@@ -128,6 +142,26 @@ class ArnaVpnService : VpnService() {
 
         @Volatile
         var activeRelayLabel: String = "DIRECT_PROTECTED"
+            internal set
+
+        @Volatile
+        var activeRelayHost: String = ""
+            internal set
+
+        @Volatile
+        var activeRelayPort: Int = 0
+            internal set
+
+        @Volatile
+        var activeRelayStatus: String = "IDLE"
+            internal set
+
+        @Volatile
+        var activeRelayDetail: String = ""
+            internal set
+
+        @Volatile
+        var lastRelayError: String = ""
             internal set
 
         @Volatile
@@ -188,19 +222,48 @@ class ArnaVpnService : VpnService() {
     private fun parseProfileFromIntent(intent: Intent?): TunnelProfile {
         val portExtra = intent?.getIntExtra(EXTRA_SERVER_PORT, 443) ?: 443
         val proxyPortExtra = intent?.getIntExtra(EXTRA_PROXY_PORT, 8080) ?: 8080
+        val rawProxyHost = intent?.getStringExtra(EXTRA_PROXY_HOST).orEmpty().trim()
+        var parsedProxyHost = rawProxyHost
+        var parsedProxyPort = if (proxyPortExtra in 1..65535) proxyPortExtra else 8080
+        var parsedUser = intent?.getStringExtra(EXTRA_AUTH_USER).orEmpty().trim()
+        var parsedPass = intent?.getStringExtra(EXTRA_AUTH_PASS).orEmpty()
+
+        // Support user:pass@host:port syntax in proxyHost
+        if (rawProxyHost.contains("@")) {
+            val credPart = rawProxyHost.substringBefore("@")
+            val addrPart = rawProxyHost.substringAfter("@")
+            if (parsedUser.isEmpty()) {
+                parsedUser = credPart.substringBefore(":")
+                parsedPass = credPart.substringAfter(":", "")
+            }
+            parsedProxyHost = addrPart.substringBefore(":").trim()
+            val pFromStr = addrPart.substringAfter(":", "").toIntOrNull()
+            if (pFromStr != null && pFromStr in 1..65535) {
+                parsedProxyPort = pFromStr
+            }
+        } else if (rawProxyHost.contains(":") && !rawProxyHost.contains("]")) {
+            parsedProxyHost = rawProxyHost.substringBefore(":").trim()
+            val pFromStr = rawProxyHost.substringAfter(":", "").toIntOrNull()
+            if (pFromStr != null && pFromStr in 1..65535) {
+                parsedProxyPort = pFromStr
+            }
+        }
+
         return TunnelProfile(
             protocol = intent?.getStringExtra(EXTRA_PROTOCOL).orEmpty().ifBlank { "custom_sni" },
             mode = intent?.getStringExtra(EXTRA_MODE).orEmpty().ifBlank { "Custom SNI" },
             serverName = intent?.getStringExtra(EXTRA_SERVER_NAME).orEmpty().ifBlank { "Arna Server" },
-            serverHost = intent?.getStringExtra(EXTRA_SERVER_HOST).orEmpty(),
+            serverHost = intent?.getStringExtra(EXTRA_SERVER_HOST).orEmpty().trim(),
             serverPort = if (portExtra in 1..65535) portExtra else 443,
             sniHost = intent?.getStringExtra(EXTRA_SNI_HOST).orEmpty().trim(),
             preserveSni = intent?.getBooleanExtra(EXTRA_PRESERVE_SNI, true) ?: true,
             usePayload = intent?.getBooleanExtra(EXTRA_USE_PAYLOAD, false) ?: false,
             payloadText = intent?.getStringExtra(EXTRA_PAYLOAD).orEmpty(),
             useProxy = intent?.getBooleanExtra(EXTRA_USE_PROXY, false) ?: false,
-            proxyHost = intent?.getStringExtra(EXTRA_PROXY_HOST).orEmpty().trim(),
-            proxyPort = if (proxyPortExtra in 1..65535) proxyPortExtra else 8080,
+            proxyHost = parsedProxyHost,
+            proxyPort = parsedProxyPort,
+            authUser = parsedUser,
+            authPass = parsedPass,
             dnsResolver = intent?.getStringExtra(EXTRA_DNS_SERVER).orEmpty().ifBlank { "1.1.1.1" },
             udpForwarding = intent?.getBooleanExtra(EXTRA_UDP_FORWARDING, true) ?: true,
             dnsLeakProtection = intent?.getBooleanExtra(EXTRA_DNS_LEAK_PROTECTION, true) ?: true,
@@ -209,13 +272,26 @@ class ArnaVpnService : VpnService() {
         )
     }
 
-    private fun updateCompanionTelemetry(profile: TunnelProfile, relayType: RelayType) {
+    private fun updateCompanionTelemetry(
+        profile: TunnelProfile,
+        relayType: RelayType,
+        relayHost: String = "",
+        relayPort: Int = 0,
+        status: String = "PROBING",
+        detail: String = "",
+        error: String = ""
+    ) {
         activeServerName = profile.serverName
         activeProtocol = profile.protocol
         activeMode = profile.mode
         activeSniHost = profile.sniHost
         activeServerPort = profile.serverPort
         activeRelayLabel = relayType.name
+        activeRelayHost = relayHost
+        activeRelayPort = relayPort
+        activeRelayStatus = status
+        activeRelayDetail = detail
+        lastRelayError = error
     }
 
     private fun applyUpdatedProfile(profile: TunnelProfile) {
@@ -362,7 +438,7 @@ class ArnaVpnService : VpnService() {
     private fun scheduleRelayDetection(profile: TunnelProfile) {
         if (profile.mode.equals("Direct", ignoreCase = true)) {
             activeRelay.set(UpstreamRelay(RelayType.DIRECT_PROTECTED))
-            activeRelayLabel = RelayType.DIRECT_PROTECTED.name
+            updateCompanionTelemetry(profile, RelayType.DIRECT_PROTECTED, status = "DIRECT", detail = "Direct protected TUN")
             return
         }
 
@@ -378,8 +454,25 @@ class ArnaVpnService : VpnService() {
         }
 
         if (candidateHost.isEmpty() || isDocumentationIp(candidateHost)) {
+            updateCompanionTelemetry(
+                profile,
+                RelayType.DIRECT_PROTECTED,
+                status = "DIRECT_FALLBACK",
+                detail = "No real upstream proxy host configured",
+                error = if (candidateHost.isEmpty()) "Empty server host" else "Placeholder IP ($candidateHost) cannot relay traffic"
+            )
+            stateListener?.invoke("reconfigured")
             return
         }
+
+        updateCompanionTelemetry(
+            profile,
+            RelayType.DIRECT_PROTECTED,
+            relayHost = candidateHost,
+            relayPort = candidatePort,
+            status = "PROBING",
+            detail = "Probing $candidateHost:$candidatePort"
+        )
 
         executor.execute(Runnable {
             detectUpstreamRelay(candidateHost, candidatePort, profile)
@@ -398,35 +491,78 @@ class ArnaVpnService : VpnService() {
         if (profile != activeProfile.get()) return
 
         val effectiveSni = profile.sniHost.ifBlank { host }
+        var lastError = ""
 
-        // 1. Test SOCKS5 proxy capability first (V2Ray / SSH dynamic / SOCKS5 node)
-        if (!profile.mode.equals("Custom Payload", ignoreCase = true) && tryProbeSocks5Proxy(host, port)) {
-            val relay = UpstreamRelay(RelayType.SOCKS5_PROXY, host, port)
-            activeRelay.set(relay)
-            activeRelayLabel = RelayType.SOCKS5_PROXY.name
-            stateListener?.invoke("reconfigured")
-            return
+        // 1. Test SOCKS5 proxy capability first (no-auth or RFC 1929 user/pass)
+        if (!profile.mode.equals("Custom Payload", ignoreCase = true)) {
+            val socksStart = System.currentTimeMillis()
+            val socksErr = tryProbeSocks5Proxy(host, port, profile.authUser, profile.authPass)
+            if (socksErr == null) {
+                val rtt = System.currentTimeMillis() - socksStart
+                val relay = UpstreamRelay(
+                    type = RelayType.SOCKS5_PROXY,
+                    host = host,
+                    port = port,
+                    authUser = profile.authUser,
+                    authPass = profile.authPass
+                )
+                activeRelay.set(relay)
+                updateCompanionTelemetry(
+                    profile,
+                    RelayType.SOCKS5_PROXY,
+                    relayHost = host,
+                    relayPort = port,
+                    status = "CONNECTED_SOCKS5",
+                    detail = "SOCKS5 $host:$port (${rtt}ms)"
+                )
+                stateListener?.invoke("reconfigured")
+                return
+            } else {
+                lastError = socksErr
+            }
         }
 
-        // 2. Test HTTP CONNECT proxy capability with configured custom payload
+        // 2. Test HTTP CONNECT proxy capability with custom payload & optional Basic auth
         if (profile.mode.contains("Payload", ignoreCase = true) ||
             profile.useProxy ||
             profile.usePayload ||
             port in listOf(80, 8080, 8000, 3128, 8888)
         ) {
-            if (tryProbeHttpConnectProxy(host, port, effectiveSni, profile.usePayload, profile.payloadText)) {
+            val httpStart = System.currentTimeMillis()
+            val httpProbe = tryProbeHttpConnectProxy(
+                host,
+                port,
+                effectiveSni,
+                profile.usePayload,
+                profile.payloadText,
+                profile.authUser,
+                profile.authPass
+            )
+            if (httpProbe.first) {
+                val rtt = System.currentTimeMillis() - httpStart
                 val relay = UpstreamRelay(
                     type = RelayType.HTTP_CONNECT_PROXY,
                     host = host,
                     port = port,
                     sniHost = effectiveSni,
                     usePayload = profile.usePayload,
-                    payloadText = profile.payloadText
+                    payloadText = profile.payloadText,
+                    authUser = profile.authUser,
+                    authPass = profile.authPass
                 )
                 activeRelay.set(relay)
-                activeRelayLabel = RelayType.HTTP_CONNECT_PROXY.name
+                updateCompanionTelemetry(
+                    profile,
+                    RelayType.HTTP_CONNECT_PROXY,
+                    relayHost = host,
+                    relayPort = port,
+                    status = "CONNECTED_HTTP_PAYLOAD",
+                    detail = "${httpProbe.second} (${rtt}ms · $host:$port)"
+                )
                 stateListener?.invoke("reconfigured")
                 return
+            } else {
+                lastError = httpProbe.second
             }
         }
 
@@ -435,7 +571,19 @@ class ArnaVpnService : VpnService() {
             profile.protocol in listOf("custom_sni", "ssl_ssh", "ssl_ovpn", "v2ray") ||
             port in listOf(443, 8443)
         ) {
-            if (tryProbeTlsSniProxy(host, port, effectiveSni, profile.usePayload, profile.payloadText, profile.allowInsecure)) {
+            val tlsStart = System.currentTimeMillis()
+            val tlsProbe = tryProbeTlsSniProxy(
+                host,
+                port,
+                effectiveSni,
+                profile.usePayload,
+                profile.payloadText,
+                profile.allowInsecure,
+                profile.authUser,
+                profile.authPass
+            )
+            if (tlsProbe.first) {
+                val rtt = System.currentTimeMillis() - tlsStart
                 val relay = UpstreamRelay(
                     type = RelayType.TLS_SNI_PROXY,
                     host = host,
@@ -443,36 +591,124 @@ class ArnaVpnService : VpnService() {
                     sniHost = effectiveSni,
                     usePayload = profile.usePayload,
                     payloadText = profile.payloadText,
-                    allowInsecure = profile.allowInsecure
+                    allowInsecure = profile.allowInsecure,
+                    authUser = profile.authUser,
+                    authPass = profile.authPass
                 )
                 activeRelay.set(relay)
-                activeRelayLabel = RelayType.TLS_SNI_PROXY.name
+                updateCompanionTelemetry(
+                    profile,
+                    RelayType.TLS_SNI_PROXY,
+                    relayHost = host,
+                    relayPort = port,
+                    status = "CONNECTED_TLS_SNI",
+                    detail = "${tlsProbe.second} · SNI $effectiveSni (${rtt}ms)"
+                )
                 stateListener?.invoke("reconfigured")
+                return
+            } else {
+                lastError = tlsProbe.second
             }
         }
+
+        // No upstream relay responded with SOCKS5 / HTTP 200 / 101 / TLS CONNECT
+        activeRelay.set(UpstreamRelay(RelayType.DIRECT_PROTECTED))
+        updateCompanionTelemetry(
+            profile,
+            RelayType.DIRECT_PROTECTED,
+            relayHost = host,
+            relayPort = port,
+            status = "DIRECT_FALLBACK",
+            detail = "No proxy relay on $host:$port — routing direct",
+            error = lastError.ifBlank { "Upstream did not accept SOCKS5 / HTTP CONNECT / TLS SNI" }
+        )
+        stateListener?.invoke("reconfigured")
+    }
+
+    private fun buildProxyAuthHeader(user: String, pass: String): String {
+        if (user.isBlank()) return ""
+        val raw = "$user:$pass".toByteArray(StandardCharsets.UTF_8)
+        val encoded = Base64.encodeToString(raw, Base64.NO_WRAP)
+        return "Proxy-Authorization: Basic $encoded\r\n"
     }
 
     private fun expandPayloadTemplate(
         template: String,
         targetHost: String,
         targetPort: Int,
-        sniHost: String
+        sniHost: String,
+        authUser: String = "",
+        authPass: String = ""
     ): String {
+        val authHeader = buildProxyAuthHeader(authUser, authPass)
+        val hostHeader = sniHost.ifBlank { "$targetHost:$targetPort" }
         if (template.isBlank()) {
-            val hostHeader = sniHost.ifBlank { "$targetHost:$targetPort" }
-            return "CONNECT $targetHost:$targetPort HTTP/1.1\r\nHost: $hostHeader\r\nConnection: Keep-Alive\r\n\r\n"
+            return "CONNECT $targetHost:$targetPort HTTP/1.1\r\nHost: $hostHeader\r\n${authHeader}Connection: Keep-Alive\r\n\r\n"
         }
-        val normalized = template
+
+        var normalized = template
+            .replace("\\r\\n", "\r\n")
+            .replace("\\n", "\n")
+            .replace("\\r", "\r")
             .replace("[host_port]", "$targetHost:$targetPort")
+            .replace("[ssh]", "$targetHost:$targetPort")
+            .replace("[host_ip]", targetHost)
             .replace("[host]", sniHost.ifBlank { targetHost })
             .replace("[port]", targetPort.toString())
             .replace("[sni]", sniHost.ifBlank { targetHost })
             .replace("[protocol]", "HTTP/1.1")
+            .replace("[method]", "CONNECT")
+            .replace("[netData]", "CONNECT $targetHost:$targetPort HTTP/1.1")
+            .replace("[raw]", "CONNECT $targetHost:$targetPort HTTP/1.1\r\nHost: $hostHeader")
+            .replace("[real_raw]", "CONNECT $targetHost:$targetPort HTTP/1.1\r\nHost: $hostHeader\r\n\r\n")
             .replace("[ua]", "ArnaTunnel/1.0 (Android)")
             .replace("[crlf]", "\r\n")
+            .replace("[lfcr]", "\n\r")
             .replace("[lf]", "\n")
             .replace("[cr]", "\r")
+
+        if (authHeader.isNotEmpty() && !normalized.contains("Proxy-Authorization:", ignoreCase = true)) {
+            normalized = if (normalized.endsWith("\r\n\r\n")) {
+                normalized.dropLast(2) + authHeader + "\r\n"
+            } else {
+                "$normalized\r\n$authHeader"
+            }
+        }
         return if (normalized.endsWith("\r\n\r\n")) normalized else "$normalized\r\n\r\n"
+    }
+
+    private fun writePayloadWithSplit(out: OutputStream, expandedPayload: String) {
+        val markerRegex = Regex("\\[(delay_split|instant_split|split)\\]", RegexOption.IGNORE_CASE)
+        val matches = markerRegex.findAll(expandedPayload).toList()
+        if (matches.isEmpty()) {
+            out.write(expandedPayload.toByteArray(StandardCharsets.US_ASCII))
+            out.flush()
+            return
+        }
+
+        var cursor = 0
+        for (match in matches) {
+            val chunk = expandedPayload.substring(cursor, match.range.first)
+            if (chunk.isNotEmpty()) {
+                out.write(chunk.toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+            }
+            val token = match.groupValues[1].lowercase()
+            if (token == "delay_split") {
+                try {
+                    Thread.sleep(60L)
+                } catch (_: InterruptedException) {
+                }
+            }
+            cursor = match.range.last + 1
+        }
+        if (cursor < expandedPayload.length) {
+            val tail = expandedPayload.substring(cursor)
+            if (tail.isNotEmpty()) {
+                out.write(tail.toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+            }
+        }
     }
 
     private fun createTlsSocket(
@@ -514,22 +750,38 @@ class ArnaVpnService : VpnService() {
         return value.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")) || value.contains(":")
     }
 
-    private fun tryProbeSocks5Proxy(host: String, port: Int): Boolean {
+    private fun tryProbeSocks5Proxy(
+        host: String,
+        port: Int,
+        authUser: String,
+        authPass: String
+    ): String? {
         var sock: Socket? = null
         return try {
             sock = Socket()
             protect(sock)
-            sock.connect(InetSocketAddress(host, port), 1800)
-            sock.soTimeout = 1800
+            sock.connect(InetSocketAddress(host, port), 2200)
+            sock.soTimeout = 2200
             val out = sock.getOutputStream()
-            val inp = sock.getInputStream()
-            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            val inp = DataInputStream(BufferedInputStream(sock.getInputStream()))
+            val greeting = if (authUser.isNotBlank()) {
+                byteArrayOf(0x05, 0x02, 0x00, 0x02)
+            } else {
+                byteArrayOf(0x05, 0x01, 0x00)
+            }
+            out.write(greeting)
             out.flush()
-            val v = inp.read()
-            val m = inp.read()
-            v == 5 && m == 0
-        } catch (_: Exception) {
-            false
+            val v = inp.readUnsignedByte()
+            val m = inp.readUnsignedByte()
+            if (v != 0x05) return "Not a SOCKS5 server"
+            if (m == 0x00) return null
+            if (m == 0x02 && authUser.isNotBlank()) {
+                if (performSocks5UserPassAuth(inp, out, authUser, authPass)) return null
+                return "SOCKS5 authentication rejected"
+            }
+            "SOCKS5 method unsupported ($m)"
+        } catch (e: Exception) {
+            e.message ?: "SOCKS5 probe failed"
         } finally {
             try {
                 sock?.close()
@@ -538,36 +790,59 @@ class ArnaVpnService : VpnService() {
         }
     }
 
+    private fun performSocks5UserPassAuth(
+        inp: DataInputStream,
+        out: OutputStream,
+        user: String,
+        pass: String
+    ): Boolean {
+        val uBytes = user.toByteArray(StandardCharsets.UTF_8)
+        val pBytes = pass.toByteArray(StandardCharsets.UTF_8)
+        if (uBytes.size > 255 || pBytes.size > 255) return false
+        val pkt = ByteArray(3 + uBytes.size + pBytes.size)
+        pkt[0] = 0x01
+        pkt[1] = uBytes.size.toByte()
+        System.arraycopy(uBytes, 0, pkt, 2, uBytes.size)
+        pkt[2 + uBytes.size] = pBytes.size.toByte()
+        System.arraycopy(pBytes, 0, pkt, 3 + uBytes.size, pBytes.size)
+        out.write(pkt)
+        out.flush()
+        val authVer = inp.readUnsignedByte()
+        val authStatus = inp.readUnsignedByte()
+        return authVer == 0x01 && authStatus == 0x00
+    }
+
     private fun tryProbeHttpConnectProxy(
         host: String,
         port: Int,
         sniHost: String,
         usePayload: Boolean,
-        payloadText: String
-    ): Boolean {
+        payloadText: String,
+        authUser: String,
+        authPass: String
+    ): Pair<Boolean, String> {
         var sock: Socket? = null
         return try {
             sock = Socket()
             protect(sock)
-            sock.connect(InetSocketAddress(host, port), 1800)
-            sock.soTimeout = 1800
+            sock.connect(InetSocketAddress(host, port), 2400)
+            sock.soTimeout = 2400
             val out = sock.getOutputStream()
             val inp = BufferedInputStream(sock.getInputStream())
             val req = if (usePayload && payloadText.isNotBlank()) {
-                expandPayloadTemplate(payloadText, "1.1.1.1", 443, sniHost)
+                expandPayloadTemplate(payloadText, "1.1.1.1", 443, sniHost, authUser, authPass)
             } else {
-                buildString {
-                    append("CONNECT 1.1.1.1:443 HTTP/1.1\r\n")
-                    append("Host: ").append(sniHost.ifBlank { "1.1.1.1:443" }).append("\r\n")
-                    append("Connection: Keep-Alive\r\n\r\n")
-                }
+                expandPayloadTemplate("", "1.1.1.1", 443, sniHost, authUser, authPass)
             }
-            out.write(req.toByteArray(StandardCharsets.US_ASCII))
-            out.flush()
-            val statusLine = readLineAscii(inp) ?: return false
-            statusLine.contains(" 200 ") || statusLine.contains(" 101 ")
-        } catch (_: Exception) {
-            false
+            writePayloadWithSplit(out, req)
+            val statusLine = readLineAscii(inp) ?: return Pair(false, "Empty HTTP response")
+            if (HTTP_TUNNEL_OK_REGEX.containsMatchIn(statusLine)) {
+                Pair(true, statusLine.trim())
+            } else {
+                Pair(false, "Proxy returned: ${statusLine.trim()}")
+            }
+        } catch (e: Exception) {
+            Pair(false, e.message ?: "HTTP CONNECT probe failed")
         } finally {
             try {
                 sock?.close()
@@ -582,24 +857,30 @@ class ArnaVpnService : VpnService() {
         sniHost: String,
         usePayload: Boolean,
         payloadText: String,
-        allowInsecure: Boolean
-    ): Boolean {
+        allowInsecure: Boolean,
+        authUser: String,
+        authPass: String
+    ): Pair<Boolean, String> {
         var sock: SSLSocket? = null
         return try {
-            sock = createTlsSocket(host, port, sniHost, allowInsecure, 2200)
+            sock = createTlsSocket(host, port, sniHost, allowInsecure, 2800)
+            val tlsProto = sock.session?.protocol ?: "TLS"
             val out = sock.getOutputStream()
             val inp = BufferedInputStream(sock.getInputStream())
             val req = if (usePayload && payloadText.isNotBlank()) {
-                expandPayloadTemplate(payloadText, "1.1.1.1", 443, sniHost)
+                expandPayloadTemplate(payloadText, "1.1.1.1", 443, sniHost, authUser, authPass)
             } else {
-                "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: ${sniHost.ifBlank { "1.1.1.1:443" }}\r\nConnection: Keep-Alive\r\n\r\n"
+                expandPayloadTemplate("", "1.1.1.1", 443, sniHost, authUser, authPass)
             }
-            out.write(req.toByteArray(StandardCharsets.US_ASCII))
-            out.flush()
-            val statusLine = readLineAscii(inp) ?: return false
-            statusLine.contains(" 200 ") || statusLine.contains(" 101 ")
-        } catch (_: Exception) {
-            false
+            writePayloadWithSplit(out, req)
+            val statusLine = readLineAscii(inp) ?: return Pair(false, "$tlsProto OK, empty CONNECT reply")
+            if (HTTP_TUNNEL_OK_REGEX.containsMatchIn(statusLine)) {
+                Pair(true, "$tlsProto · ${statusLine.trim()}")
+            } else {
+                Pair(false, "$tlsProto reply: ${statusLine.trim()}")
+            }
+        } catch (e: Exception) {
+            Pair(false, e.message ?: "TLS/SNI probe failed")
         } finally {
             try {
                 sock?.close()
@@ -714,14 +995,14 @@ class ArnaVpnService : VpnService() {
     ) {
         var upstream: Socket? = null
         try {
-            val up = connectProtectedTcp(targetHost, targetPort)
-            upstream = up
-            up.tcpNoDelay = true
-            up.soTimeout = 0
+            val relayConn = connectProtectedTcp(targetHost, targetPort)
+            upstream = relayConn.socket
+            relayConn.socket.tcpNoDelay = true
+            relayConn.socket.soTimeout = 0
             client.soTimeout = 0
 
             sendSocks5Reply(clientOut, 0x00)
-            pipeBidirectional(clientIn, clientOut, up.getInputStream(), up.getOutputStream())
+            pipeBidirectional(clientIn, clientOut, relayConn.input, relayConn.output)
         } catch (_: Exception) {
             try {
                 sendSocks5Reply(clientOut, 0x05) // Connection refused
@@ -735,11 +1016,11 @@ class ArnaVpnService : VpnService() {
         }
     }
 
-    private fun connectProtectedTcp(targetHost: String, targetPort: Int): Socket {
+    private fun connectProtectedTcp(targetHost: String, targetPort: Int): ConnectedRelay {
         val relay = activeRelay.get()
         if (relay.type == RelayType.SOCKS5_PROXY && relay.host.isNotEmpty() && relay.port > 0) {
             try {
-                val viaSocks = connectViaUpstreamSocks5(relay.host, relay.port, targetHost, targetPort)
+                val viaSocks = connectViaUpstreamSocks5(relay, targetHost, targetPort)
                 if (viaSocks != null) return viaSocks
             } catch (_: Exception) {
             }
@@ -760,25 +1041,41 @@ class ArnaVpnService : VpnService() {
         val direct = Socket()
         protect(direct)
         direct.connect(InetSocketAddress(targetHost, targetPort), 10000)
-        return direct
+        return ConnectedRelay(direct, direct.getInputStream(), direct.getOutputStream())
     }
 
     private fun connectViaUpstreamSocks5(
-        proxyHost: String,
-        proxyPort: Int,
+        relay: UpstreamRelay,
         targetHost: String,
         targetPort: Int
-    ): Socket? {
+    ): ConnectedRelay? {
         val sock = Socket()
         protect(sock)
-        sock.connect(InetSocketAddress(proxyHost, proxyPort), 5000)
+        sock.connect(InetSocketAddress(relay.host, relay.port), 5000)
         sock.soTimeout = 5000
         val out = sock.getOutputStream()
-        val inp = DataInputStream(BufferedInputStream(sock.getInputStream()))
+        val bufIn = BufferedInputStream(sock.getInputStream())
+        val inp = DataInputStream(bufIn)
 
-        out.write(byteArrayOf(0x05, 0x01, 0x00))
+        val greeting = if (relay.authUser.isNotBlank()) {
+            byteArrayOf(0x05, 0x02, 0x00, 0x02)
+        } else {
+            byteArrayOf(0x05, 0x01, 0x00)
+        }
+        out.write(greeting)
         out.flush()
-        if (inp.readUnsignedByte() != 0x05 || inp.readUnsignedByte() != 0x00) {
+        val ver = inp.readUnsignedByte()
+        val method = inp.readUnsignedByte()
+        if (ver != 0x05) {
+            sock.close()
+            return null
+        }
+        if (method == 0x02) {
+            if (relay.authUser.isBlank() || !performSocks5UserPassAuth(inp, out, relay.authUser, relay.authPass)) {
+                sock.close()
+                return null
+            }
+        } else if (method != 0x00) {
             sock.close()
             return null
         }
@@ -817,49 +1114,50 @@ class ArnaVpnService : VpnService() {
             return null
         }
         sock.soTimeout = 0
-        return sock
+        // Preserve BufferedInputStream so no server bytes read ahead are lost
+        return ConnectedRelay(sock, bufIn, out)
     }
 
     private fun connectViaUpstreamHttp(
         relay: UpstreamRelay,
         targetHost: String,
         targetPort: Int
-    ): Socket? {
+    ): ConnectedRelay? {
         val sock = Socket()
         protect(sock)
         sock.connect(InetSocketAddress(relay.host, relay.port), 5000)
         sock.soTimeout = 5000
         val out = sock.getOutputStream()
-        val inp = BufferedInputStream(sock.getInputStream())
+        val bufIn = BufferedInputStream(sock.getInputStream())
         val req = if (relay.usePayload && relay.payloadText.isNotBlank()) {
-            expandPayloadTemplate(relay.payloadText, targetHost, targetPort, relay.sniHost)
+            expandPayloadTemplate(relay.payloadText, targetHost, targetPort, relay.sniHost, relay.authUser, relay.authPass)
         } else {
-            "CONNECT $targetHost:$targetPort HTTP/1.1\r\nHost: ${relay.sniHost.ifBlank { "$targetHost:$targetPort" }}\r\nConnection: Keep-Alive\r\n\r\n"
+            expandPayloadTemplate("", targetHost, targetPort, relay.sniHost, relay.authUser, relay.authPass)
         }
-        out.write(req.toByteArray(StandardCharsets.US_ASCII))
-        out.flush()
+        writePayloadWithSplit(out, req)
 
-        val status = readLineAscii(inp) ?: run {
+        val status = readLineAscii(bufIn) ?: run {
             sock.close()
             return null
         }
         while (true) {
-            val h = readLineAscii(inp) ?: break
+            val h = readLineAscii(bufIn) ?: break
             if (h.isEmpty()) break
         }
-        if (!status.contains(" 200 ") && !status.contains(" 101 ")) {
+        if (!HTTP_TUNNEL_OK_REGEX.containsMatchIn(status)) {
             sock.close()
             return null
         }
         sock.soTimeout = 0
-        return sock
+        // Preserve BufferedInputStream so leftover tunneled payload bytes are never dropped
+        return ConnectedRelay(sock, bufIn, out)
     }
 
     private fun connectViaUpstreamTlsSni(
         relay: UpstreamRelay,
         targetHost: String,
         targetPort: Int
-    ): Socket? {
+    ): ConnectedRelay? {
         val sock = createTlsSocket(
             host = relay.host,
             port = relay.port,
@@ -868,29 +1166,29 @@ class ArnaVpnService : VpnService() {
             timeoutMs = 5000
         )
         val out = sock.getOutputStream()
-        val inp = BufferedInputStream(sock.getInputStream())
+        val bufIn = BufferedInputStream(sock.getInputStream())
         val req = if (relay.usePayload && relay.payloadText.isNotBlank()) {
-            expandPayloadTemplate(relay.payloadText, targetHost, targetPort, relay.sniHost)
+            expandPayloadTemplate(relay.payloadText, targetHost, targetPort, relay.sniHost, relay.authUser, relay.authPass)
         } else {
-            "CONNECT $targetHost:$targetPort HTTP/1.1\r\nHost: ${relay.sniHost.ifBlank { "$targetHost:$targetPort" }}\r\nConnection: Keep-Alive\r\n\r\n"
+            expandPayloadTemplate("", targetHost, targetPort, relay.sniHost, relay.authUser, relay.authPass)
         }
-        out.write(req.toByteArray(StandardCharsets.US_ASCII))
-        out.flush()
+        writePayloadWithSplit(out, req)
 
-        val status = readLineAscii(inp) ?: run {
+        val status = readLineAscii(bufIn) ?: run {
             sock.close()
             return null
         }
         while (true) {
-            val h = readLineAscii(inp) ?: break
+            val h = readLineAscii(bufIn) ?: break
             if (h.isEmpty()) break
         }
-        if (!status.contains(" 200 ") && !status.contains(" 101 ")) {
+        if (!HTTP_TUNNEL_OK_REGEX.containsMatchIn(status)) {
             sock.close()
             return null
         }
         sock.soTimeout = 0
-        return sock
+        // Preserve BufferedInputStream so leftover tunneled TLS/SSH bytes are never dropped
+        return ConnectedRelay(sock, bufIn, out)
     }
 
     private fun handleUdpAssociate(
@@ -1096,6 +1394,12 @@ class ArnaVpnService : VpnService() {
         val wasRunning = isRunning
         isRunning = false
         activeServerName = ""
+        activeRelayLabel = "DIRECT_PROTECTED"
+        activeRelayHost = ""
+        activeRelayPort = 0
+        activeRelayStatus = "IDLE"
+        activeRelayDetail = ""
+        lastRelayError = ""
         if (wasRunning) {
             stateListener?.invoke("disconnected")
         }

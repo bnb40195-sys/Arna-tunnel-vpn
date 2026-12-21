@@ -202,6 +202,8 @@ export interface NativeVpnPayload {
   useProxy: boolean;
   proxyHost: string;
   proxyPort: number;
+  authUser?: string;
+  authPass?: string;
   dnsResolver: string;
   udpForwarding: boolean;
   dnsLeakProtection: boolean;

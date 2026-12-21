@@ -21,11 +21,28 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
@@ -43,6 +60,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingUseProxy: Boolean = false
     private var pendingProxyHost: String = ""
     private var pendingProxyPort: Int = 8080
+    private var pendingAuthUser: String = ""
+    private var pendingAuthPass: String = ""
     private var pendingDnsResolver: String = "1.1.1.1"
     private var pendingUdpForwarding: Boolean = true
     private var pendingDnsLeakProtection: Boolean = true
@@ -85,6 +104,11 @@ class MainActivity : AppCompatActivity() {
                 put("sniHost", ArnaVpnService.activeSniHost)
                 put("serverPort", ArnaVpnService.activeServerPort)
                 put("relayType", ArnaVpnService.activeRelayLabel)
+                put("relayHost", ArnaVpnService.activeRelayHost)
+                put("relayPort", ArnaVpnService.activeRelayPort)
+                put("relayStatus", ArnaVpnService.activeRelayStatus)
+                put("relayDetail", ArnaVpnService.activeRelayDetail)
+                put("relayError", ArnaVpnService.lastRelayError)
             }.toString()
         }
 
@@ -159,6 +183,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        @JavascriptInterface
+        fun runSpeedTest() {
+            Thread(Runnable {
+                executeNativeSpeedTest()
+            }, "ArnaSpeedTest").apply {
+                isDaemon = true
+                start()
+            }
+        }
     }
 
     private fun parsePendingConfigJson(configJson: String) {
@@ -178,6 +212,8 @@ class MainActivity : AppCompatActivity() {
             pendingProxyHost = obj.optString("proxyHost", "")
             val pp = obj.optInt("proxyPort", 8080)
             pendingProxyPort = if (pp in 1..65535) pp else 8080
+            pendingAuthUser = obj.optString("authUser", "")
+            pendingAuthPass = obj.optString("authPass", "")
             pendingDnsResolver = obj.optString("dnsResolver", "1.1.1.1").ifBlank { "1.1.1.1" }
             pendingUdpForwarding = obj.optBoolean("udpForwarding", true)
             pendingDnsLeakProtection = obj.optBoolean("dnsLeakProtection", true)
@@ -224,6 +260,8 @@ class MainActivity : AppCompatActivity() {
             putExtra(ArnaVpnService.EXTRA_USE_PROXY, pendingUseProxy)
             putExtra(ArnaVpnService.EXTRA_PROXY_HOST, pendingProxyHost)
             putExtra(ArnaVpnService.EXTRA_PROXY_PORT, pendingProxyPort)
+            putExtra(ArnaVpnService.EXTRA_AUTH_USER, pendingAuthUser)
+            putExtra(ArnaVpnService.EXTRA_AUTH_PASS, pendingAuthPass)
             putExtra(ArnaVpnService.EXTRA_DNS_SERVER, pendingDnsResolver)
             putExtra(ArnaVpnService.EXTRA_UDP_FORWARDING, pendingUdpForwarding)
             putExtra(ArnaVpnService.EXTRA_DNS_LEAK_PROTECTION, pendingDnsLeakProtection)
@@ -280,8 +318,14 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest
             ): WebResourceResponse? {
                 val url = request.url
-                if (url.host == "appassets.androidplatform.net" && url.path == "/api/web-proxy") {
-                    return handleNativeWebProxy(url)
+                if (url.host == "appassets.androidplatform.net") {
+                    when (url.path) {
+                        "/api/web-proxy" -> return handleNativeWebProxy(url)
+                        "/api/check-host" -> return handleNativeCheckHost(url)
+                        "/api/speed-ping" -> return jsonWebResponse(
+                            JSONObject().put("t", System.currentTimeMillis()).toString()
+                        )
+                    }
                 }
 
                 val direct = assetLoader.shouldInterceptRequest(url)
@@ -334,6 +378,491 @@ class MainActivity : AppCompatActivity() {
         if (::webView.isInitialized) {
             val state = if (ArnaVpnService.isRunning) "connected" else "disconnected"
             notifyWebVpnState(state)
+        }
+    }
+
+    private fun jsonWebResponse(json: String, statusCode: Int = 200): WebResourceResponse {
+        val headers = mapOf(
+            "Cache-Control" to "no-store",
+            "Access-Control-Allow-Origin" to "*"
+        )
+        val reason = if (statusCode == 200) "OK" else "Error"
+        return WebResourceResponse(
+            "application/json",
+            "UTF-8",
+            statusCode,
+            reason,
+            headers,
+            ByteArrayInputStream(json.toByteArray(StandardCharsets.UTF_8))
+        )
+    }
+
+    private fun isPrivateOrLocalAddress(addr: InetAddress): Boolean {
+        if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress || addr.isSiteLocalAddress) {
+            return true
+        }
+        val bytes = addr.address
+        if (bytes.size == 4) {
+            val a = bytes[0].toInt() and 0xFF
+            val b = bytes[1].toInt() and 0xFF
+            if (a == 0 || a == 10 || a == 127) return true
+            if (a == 169 && b == 254) return true
+            if (a == 172 && b in 16..31) return true
+            if (a == 192 && b == 168) return true
+            if (a == 100 && b in 64..127) return true
+            if (a >= 224) return true
+        } else if (bytes.size == 16) {
+            val first = bytes[0].toInt() and 0xFF
+            if ((first and 0xFE) == 0xFC) return true // fc00::/7 unique local
+        }
+        return false
+    }
+
+    private fun isIpLiteral(value: String): Boolean {
+        val v4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+        return v4.matches(value) || value.contains(":")
+    }
+
+    private fun extractDnField(dn: String, key: String): String? {
+        val parts = dn.split(",")
+        val prefix = "$key="
+        for (part in parts) {
+            val trimmed = part.trim()
+            if (trimmed.startsWith(prefix, ignoreCase = true)) {
+                return trimmed.substring(prefix.length).trim().trim('"').ifBlank { null }
+            }
+        }
+        return null
+    }
+
+    private fun handleNativeCheckHost(requestUri: Uri): WebResourceResponse {
+        val rawHost = requestUri.getQueryParameter("host").orEmpty().trim()
+        val requestedPort = (requestUri.getQueryParameter("port")?.toIntOrNull() ?: 443).coerceIn(1, 65535)
+        val rawMethod = requestUri.getQueryParameter("method").orEmpty().uppercase()
+        val fetchMethod = if (rawMethod in listOf("GET", "HEAD", "OPTIONS")) rawMethod else "HEAD"
+
+        if (rawHost.isEmpty()) {
+            return jsonWebResponse(
+                JSONObject().put("ok", false).put("error", "Missing host parameter").toString(),
+                400
+            )
+        }
+
+        val cleanHost = rawHost
+            .replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
+            .substringBefore("/")
+            .substringBefore(":")
+            .trim()
+
+        val lowerHost = cleanHost.lowercase()
+        if (cleanHost.isEmpty() ||
+            lowerHost == "localhost" ||
+            lowerHost.endsWith(".local") ||
+            lowerHost.endsWith(".internal") ||
+            lowerHost.endsWith(".localhost")
+        ) {
+            return jsonWebResponse(
+                JSONObject()
+                    .put("ok", false)
+                    .put("host", cleanHost)
+                    .put("error", "Blocked or invalid hostname")
+                    .toString()
+            )
+        }
+
+        return try {
+            val dnsStart = System.currentTimeMillis()
+            val resolvedAll = InetAddress.getAllByName(cleanHost)
+            val dnsMs = (System.currentTimeMillis() - dnsStart).toInt()
+
+            val ipv4List = mutableListOf<String>()
+            val ipv6List = mutableListOf<String>()
+            var targetAddr: InetAddress? = null
+            for (addr in resolvedAll) {
+                if (isPrivateOrLocalAddress(addr)) {
+                    throw SecurityException("Resolved to private/internal IP")
+                }
+                if (targetAddr == null) targetAddr = addr
+                val ipText = addr.hostAddress ?: continue
+                if (addr is Inet4Address && !ipv4List.contains(ipText)) ipv4List.add(ipText)
+                if (addr is Inet6Address && !ipv6List.contains(ipText)) ipv6List.add(ipText)
+            }
+            val finalTarget = targetAddr ?: throw IllegalStateException("DNS resolution returned no addresses")
+            val targetIp = finalTarget.hostAddress ?: cleanHost
+
+            // 1. TCP Port Probe
+            val tcpObj = JSONObject()
+            var tcpSock: Socket? = null
+            val tcpStart = System.currentTimeMillis()
+            try {
+                tcpSock = Socket()
+                tcpSock.connect(InetSocketAddress(finalTarget, requestedPort), 5000)
+                val tcpLatency = (System.currentTimeMillis() - tcpStart).toInt()
+                tcpSock.soTimeout = 250
+                var banner: String? = null
+                try {
+                    val buf = ByteArray(128)
+                    val read = tcpSock.getInputStream().read(buf)
+                    if (read > 0) {
+                        banner = String(buf, 0, read, StandardCharsets.UTF_8)
+                            .replace(Regex("[\\r\\n]+"), " ")
+                            .trim()
+                            .take(120)
+                            .ifBlank { null }
+                    }
+                } catch (_: Exception) {
+                }
+                tcpObj.put("connected", true)
+                tcpObj.put("latencyMs", tcpLatency)
+                tcpObj.put("banner", banner ?: JSONObject.NULL)
+            } catch (e: Exception) {
+                tcpObj.put("connected", false)
+                tcpObj.put("latencyMs", (System.currentTimeMillis() - tcpStart).toInt())
+                tcpObj.put("banner", JSONObject.NULL)
+                tcpObj.put("error", e.message ?: "TCP connection failed")
+            } finally {
+                try {
+                    tcpSock?.close()
+                } catch (_: Exception) {
+                }
+            }
+
+            // 2. TLS / SNI Handshake Probe
+            val nonTlsPorts = setOf(21, 22, 53, 80, 1194, 3128, 8000, 8080)
+            val tlsObj = JSONObject()
+            val sanArray = JSONArray()
+            if (requestedPort in nonTlsPorts) {
+                tlsObj.put("connected", false)
+                tlsObj.put("latencyMs", 0)
+                tlsObj.put("protocol", JSONObject.NULL)
+                tlsObj.put("cipherName", JSONObject.NULL)
+                tlsObj.put("alpnProtocol", JSONObject.NULL)
+                tlsObj.put("subjectCn", JSONObject.NULL)
+                tlsObj.put("issuer", JSONObject.NULL)
+                tlsObj.put("validTo", JSONObject.NULL)
+                tlsObj.put("sanDomains", sanArray)
+                tlsObj.put("error", "Plain TCP port (TLS skipped)")
+            } else {
+                var baseSock: Socket? = null
+                var sslSock: SSLSocket? = null
+                val tlsStart = System.currentTimeMillis()
+                try {
+                    val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+                        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                        override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+                    })
+                    val sc = SSLContext.getInstance("TLS")
+                    sc.init(null, trustAll, SecureRandom())
+
+                    baseSock = Socket()
+                    baseSock.connect(InetSocketAddress(finalTarget, requestedPort), 6000)
+                    baseSock.soTimeout = 6000
+                    sslSock = sc.socketFactory.createSocket(baseSock, cleanHost, requestedPort, true) as SSLSocket
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !isIpLiteral(cleanHost)) {
+                        val params = sslSock.sslParameters
+                        params.serverNames = listOf(SNIHostName(cleanHost))
+                        sslSock.sslParameters = params
+                    }
+                    sslSock.startHandshake()
+                    val tlsLatency = (System.currentTimeMillis() - tlsStart).toInt()
+                    val session = sslSock.session
+                    var subjectCn: String? = null
+                    var issuer: String? = null
+                    var validTo: String? = null
+                    val uniqueSans = LinkedHashSet<String>()
+                    try {
+                        val cert = session.peerCertificates.firstOrNull() as? X509Certificate
+                        if (cert != null) {
+                            subjectCn = extractDnField(cert.subjectX500Principal.name, "CN")
+                            val issuerDn = cert.issuerX500Principal.name
+                            issuer = extractDnField(issuerDn, "O") ?: extractDnField(issuerDn, "CN")
+                            validTo = cert.notAfter?.toString()
+                            val altNames = cert.subjectAlternativeNames
+                            if (altNames != null) {
+                                for (entry in altNames) {
+                                    val type = entry.getOrNull(0) as? Int
+                                    val value = entry.getOrNull(1) as? String
+                                    if (type == 2 && !value.isNullOrBlank() && uniqueSans.size < 30) {
+                                        uniqueSans.add(value.trim())
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    for (d in uniqueSans) sanArray.put(d)
+
+                    tlsObj.put("connected", true)
+                    tlsObj.put("latencyMs", tlsLatency)
+                    tlsObj.put("protocol", session.protocol ?: JSONObject.NULL)
+                    tlsObj.put("cipherName", session.cipherSuite ?: JSONObject.NULL)
+                    tlsObj.put("alpnProtocol", JSONObject.NULL)
+                    tlsObj.put("subjectCn", subjectCn ?: JSONObject.NULL)
+                    tlsObj.put("issuer", issuer ?: JSONObject.NULL)
+                    tlsObj.put("validTo", validTo ?: JSONObject.NULL)
+                    tlsObj.put("sanDomains", sanArray)
+                } catch (e: Exception) {
+                    tlsObj.put("connected", false)
+                    tlsObj.put("latencyMs", (System.currentTimeMillis() - tlsStart).toInt())
+                    tlsObj.put("protocol", JSONObject.NULL)
+                    tlsObj.put("cipherName", JSONObject.NULL)
+                    tlsObj.put("alpnProtocol", JSONObject.NULL)
+                    tlsObj.put("subjectCn", JSONObject.NULL)
+                    tlsObj.put("issuer", JSONObject.NULL)
+                    tlsObj.put("validTo", JSONObject.NULL)
+                    tlsObj.put("sanDomains", sanArray)
+                    tlsObj.put("error", e.message ?: "TLS handshake failed")
+                } finally {
+                    try {
+                        sslSock?.close()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        baseSock?.close()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+
+            // 3. HTTP / CDN Headers Probe
+            val httpObj = JSONObject()
+            val hdrObj = JSONObject()
+            var httpStatus: Int? = null
+            var httpStatusText: String? = null
+            var httpMs: Int? = null
+            var cdnProvider = "Direct / Unknown Edge"
+            val scheme = if (requestedPort == 80 || requestedPort == 8080) "http" else "https"
+            var httpConn: HttpURLConnection? = null
+            try {
+                val hStart = System.currentTimeMillis()
+                httpConn = (URL("$scheme://$cleanHost").openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    requestMethod = fetchMethod
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    setRequestProperty("User-Agent", "ArnaTunnel-Diagnostics/2.0")
+                }
+                httpStatus = httpConn.responseCode
+                httpStatusText = httpConn.responseMessage ?: ""
+                httpMs = (System.currentTimeMillis() - hStart).toInt()
+                val keys = listOf("server", "cf-ray", "cf-cache-status", "via", "x-cache", "content-type", "alt-svc", "x-served-by")
+                for (k in keys) {
+                    val v = httpConn.getHeaderField(k)
+                    if (!v.isNullOrBlank()) hdrObj.put(k, v)
+                }
+                val srvHeader = httpConn.getHeaderField("server").orEmpty()
+                val srvLower = srvHeader.lowercase()
+                cdnProvider = when {
+                    !httpConn.getHeaderField("cf-ray").isNullOrBlank() || srvLower.contains("cloudflare") -> "Cloudflare Edge"
+                    !httpConn.getHeaderField("x-served-by").isNullOrBlank() || srvLower.contains("fastly") || srvLower.contains("varnish") -> "Fastly / Varnish CDN"
+                    srvLower.contains("akamaighost") || !httpConn.getHeaderField("x-akamai-transformed").isNullOrBlank() -> "Akamai CDN"
+                    !httpConn.getHeaderField("x-amz-cf-id").isNullOrBlank() || srvLower.contains("cloudfront") -> "AWS CloudFront"
+                    srvLower.contains("gws") || srvLower.contains("sffe") || srvLower.contains("esf") -> "Google Global Edge"
+                    srvHeader.isNotBlank() -> srvHeader
+                    else -> "Direct / Unknown Edge"
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    httpConn?.disconnect()
+                } catch (_: Exception) {
+                }
+            }
+
+            val wsCapable =
+                cdnProvider.contains("Cloudflare") ||
+                    cdnProvider.contains("Fastly") ||
+                    cdnProvider.contains("Google") ||
+                    httpStatus == 101 ||
+                    httpStatus == 200 ||
+                    httpStatus == 301 ||
+                    httpStatus == 302
+
+            httpObj.put("status", httpStatus ?: JSONObject.NULL)
+            httpObj.put("statusText", httpStatusText ?: JSONObject.NULL)
+            httpObj.put("latencyMs", httpMs ?: JSONObject.NULL)
+            httpObj.put("headers", hdrObj)
+            httpObj.put("cdnProvider", cdnProvider)
+            httpObj.put("websocketCapable", wsCapable)
+
+            val ipv4Json = JSONArray().apply { ipv4List.forEach { put(it) } }
+            val ipv6Json = JSONArray().apply { ipv6List.forEach { put(it) } }
+
+            val result = JSONObject()
+                .put("ok", true)
+                .put("host", cleanHost)
+                .put("port", requestedPort)
+                .put("dnsMs", dnsMs)
+                .put("ipv4", ipv4Json)
+                .put("ipv6", ipv6Json)
+                .put("cnames", JSONArray())
+                .put("tcp", tcpObj)
+                .put("tls", tlsObj)
+                .put("http", httpObj)
+                .put("sanDomains", sanArray)
+                .put("targetIp", targetIp)
+
+            jsonWebResponse(result.toString())
+        } catch (err: Exception) {
+            jsonWebResponse(
+                JSONObject()
+                    .put("ok", false)
+                    .put("host", cleanHost)
+                    .put("error", err.message ?: "Host check failed")
+                    .toString()
+            )
+        }
+    }
+
+    private fun emitNativeSpeedUpdate(payload: JSONObject) {
+        if (!::webView.isInitialized) return
+        val quoted = JSONObject.quote(payload.toString())
+        webView.post {
+            webView.evaluateJavascript(
+                "window.onArnaNativeSpeedTestUpdate && window.onArnaNativeSpeedTestUpdate($quoted);",
+                null
+            )
+        }
+    }
+
+    private fun executeNativeSpeedTest() {
+        try {
+            emitNativeSpeedUpdate(
+                JSONObject().put("phase", "ping").put("done", false)
+            )
+
+            // 1. Ping & Jitter (4 real HTTPS round-trips)
+            val pings = mutableListOf<Double>()
+            for (i in 0 until 4) {
+                var conn: HttpURLConnection? = null
+                try {
+                    val t0 = System.nanoTime()
+                    conn = (URL("https://speed.cloudflare.com/__down?bytes=1&ts=${System.currentTimeMillis()}_$i").openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 6000
+                        readTimeout = 6000
+                        useCaches = false
+                        setRequestProperty("Cache-Control", "no-store")
+                    }
+                    conn.inputStream?.use { it.readBytes() }
+                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+                    pings.add(elapsedMs)
+                } catch (_: Exception) {
+                } finally {
+                    try {
+                        conn?.disconnect()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            if (pings.isEmpty()) {
+                emitNativeSpeedUpdate(
+                    JSONObject()
+                        .put("phase", "error")
+                        .put("done", true)
+                        .put("error", "تعذر الوصول لخادم قياس السرعة")
+                )
+                return
+            }
+            val avgPing = pings.average().roundToInt()
+            var jitterSum = 0.0
+            for (idx in 1 until pings.size) {
+                jitterSum += abs(pings[idx] - pings[idx - 1])
+            }
+            val jitterVal = if (pings.size > 1) (jitterSum / (pings.size - 1)).roundToInt() else 0
+            emitNativeSpeedUpdate(
+                JSONObject()
+                    .put("phase", "download")
+                    .put("done", false)
+                    .put("ping", avgPing)
+                    .put("jitter", jitterVal)
+            )
+
+            // 2. Real Download Speed (2 MB from Cloudflare speed endpoint)
+            var downMbps = 0.0
+            var downConn: HttpURLConnection? = null
+            try {
+                val targetBytes = 2_000_000
+                val dStart = System.nanoTime()
+                downConn = (URL("https://speed.cloudflare.com/__down?bytes=$targetBytes&ts=${System.currentTimeMillis()}").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 10000
+                    readTimeout = 15000
+                    useCaches = false
+                    setRequestProperty("Cache-Control", "no-store")
+                }
+                var totalRead = 0L
+                val buf = ByteArray(16384)
+                BufferedInputStream(downConn.inputStream).use { inp ->
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        totalRead += n.toLong()
+                    }
+                }
+                val dSec = max(0.01, (System.nanoTime() - dStart) / 1_000_000_000.0)
+                downMbps = ((totalRead * 8.0) / (dSec * 1_000_000.0) * 100.0).roundToInt() / 100.0
+            } finally {
+                try {
+                    downConn?.disconnect()
+                } catch (_: Exception) {
+                }
+            }
+            emitNativeSpeedUpdate(
+                JSONObject()
+                    .put("phase", "upload")
+                    .put("done", false)
+                    .put("ping", avgPing)
+                    .put("jitter", jitterVal)
+                    .put("downloadMbps", downMbps)
+            )
+
+            // 3. Real Upload Speed (512 KB POST to Cloudflare speed endpoint)
+            var upMbps = 0.0
+            var upConn: HttpURLConnection? = null
+            try {
+                val upSize = 512 * 1024
+                val upPayload = ByteArray(upSize) { 0x61.toByte() }
+                val uStart = System.nanoTime()
+                upConn = (URL("https://speed.cloudflare.com/__up").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 10000
+                    readTimeout = 15000
+                    setFixedLengthStreamingMode(upSize)
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                }
+                upConn.outputStream.use { out ->
+                    out.write(upPayload)
+                    out.flush()
+                }
+                val status = upConn.responseCode
+                val drain = if (status >= 400) upConn.errorStream else upConn.inputStream
+                drain?.use { it.readBytes() }
+                val uSec = max(0.01, (System.nanoTime() - uStart) / 1_000_000_000.0)
+                upMbps = ((upSize * 8.0) / (uSec * 1_000_000.0) * 100.0).roundToInt() / 100.0
+            } finally {
+                try {
+                    upConn?.disconnect()
+                } catch (_: Exception) {
+                }
+            }
+
+            emitNativeSpeedUpdate(
+                JSONObject()
+                    .put("phase", "done")
+                    .put("done", true)
+                    .put("ping", avgPing)
+                    .put("jitter", jitterVal)
+                    .put("downloadMbps", downMbps)
+                    .put("uploadMbps", upMbps)
+            )
+        } catch (err: Exception) {
+            emitNativeSpeedUpdate(
+                JSONObject()
+                    .put("phase", "error")
+                    .put("done", true)
+                    .put("error", err.message ?: "Speed test failed")
+            )
         }
     }
 
